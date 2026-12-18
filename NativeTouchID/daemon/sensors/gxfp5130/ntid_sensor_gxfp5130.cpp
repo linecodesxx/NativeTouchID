@@ -44,10 +44,11 @@ static std::string openErrorText(IOReturn err) {
 }
 
 static std::string pinDiagText(const NTIDGxfpPinDiag &diag) {
-    char buf[192];
+    char buf[512];
     snprintf(buf,
              sizeof(buf),
-             "raw=%u enc=0x%08x owned=%u in=%u out=%u pad0=0x%08x pad1=0x%08x mask=0x%x",
+             "raw=%u enc=0x%08x owned=%u in=%u out=%u pad0=0x%08x pad1=0x%08x mask=0x%x "
+             "ret=[0x%x,0x%x,0x%x,0x%x,0x%x] val=[0x%x,0x%x,0x%x,0x%x,0x%x]",
              diag.rawPin,
              diag.encodedPin,
              diag.hostOwned,
@@ -55,7 +56,17 @@ static std::string pinDiagText(const NTIDGxfpPinDiag &diag) {
              diag.outputLatch,
              diag.padCfg0,
              diag.padCfg1,
-             diag.methodMask);
+             diag.methodMask,
+             static_cast<uint32_t>(diag.methodRet[0]),
+             static_cast<uint32_t>(diag.methodRet[1]),
+             static_cast<uint32_t>(diag.methodRet[2]),
+             static_cast<uint32_t>(diag.methodRet[3]),
+             static_cast<uint32_t>(diag.methodRet[4]),
+             diag.methodValue[0],
+             diag.methodValue[1],
+             diag.methodValue[2],
+             diag.methodValue[3],
+             diag.methodValue[4]);
     return buf;
 }
 
@@ -221,6 +232,30 @@ bool NTIDGxfp5130Sensor::probeHardwareSummary(std::string &summaryOut, std::stri
     out += "} irq{";
     out += pinDiagText(info.irq);
     out += "}";
+    {
+        const NTIDGxfpAcpiProbe &p = info.acpiProbe;
+        char probeBuf[512];
+        snprintf(probeBuf,
+                 sizeof(probeBuf),
+                 " acpi_probe{scope=%u name=%s ghp=0x%x(%u) ggrp=0x%x(%u) ginf=0x%x(0x%x) "
+                 "gadr=0x%x(0x%x) gpcl=0x%x(type=%u count=%u) sta=0x%x(%u)}",
+                 p.scopeResolved,
+                 p.scopeName[0] ? p.scopeName : "?",
+                 static_cast<uint32_t>(p.evalGhp),
+                 p.evalGhpValue,
+                 static_cast<uint32_t>(p.evalGgrp),
+                 p.evalGgrpValue,
+                 static_cast<uint32_t>(p.evalGinf),
+                 p.evalGinfValue,
+                 static_cast<uint32_t>(p.evalGadr),
+                 p.evalGadrValue,
+                 static_cast<uint32_t>(p.evalGpcl),
+                 p.evalGpclType,
+                 p.evalGpclCount,
+                 static_cast<uint32_t>(p.evalSta),
+                 p.evalStaValue);
+        out += probeBuf;
+    }
 
     const bool gpioReady = (info.flags & kNTIDGxfpInfoGpioReady) != 0;
     if (!gpioReady) {

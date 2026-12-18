@@ -48,8 +48,10 @@ enum NTIDGxfpInfoFlags : uint32_t {
 
 enum NTIDGxfpAcpiPathMode : uint32_t {
     kNTIDGxfpAcpiPathNone = 0,
-    kNTIDGxfpAcpiPathRelative = 1,
-    kNTIDGxfpAcpiPathAbsolute = 2
+    // Apple's IOACPIPlatformDevice::evaluateObject accepts only a 4-character
+    // ACPI name relative to the device scope. GXFP5130 GPIO methods live under
+    // \_SB, so they are evaluated through the \_SB IOACPIPlatformDevice.
+    kNTIDGxfpAcpiPathSbScope = 1
 };
 
 enum NTIDGxfpPinMethodFlags : uint32_t {
@@ -69,6 +71,26 @@ struct NTIDGxfpPinDiag {
     uint32_t padCfg0;
     uint32_t padCfg1;
     uint32_t methodMask;
+    int32_t methodRet[5];
+    uint32_t methodValue[5];
+};
+
+struct NTIDGxfpAcpiProbe {
+    uint32_t scopeResolved;
+    char scopeName[16];
+    int32_t evalGhp;
+    uint32_t evalGhpValue;
+    int32_t evalGgrp;
+    uint32_t evalGgrpValue;
+    int32_t evalGinf;
+    uint32_t evalGinfValue;
+    int32_t evalGadr;
+    uint32_t evalGadrValue;
+    int32_t evalGpcl;
+    uint32_t evalGpclType;
+    uint32_t evalGpclCount;
+    int32_t evalSta;
+    uint32_t evalStaValue;
 };
 
 struct NTIDGxfpInfoOut {
@@ -81,6 +103,7 @@ struct NTIDGxfpInfoOut {
     NTIDGxfpPinDiag writeDone;
     NTIDGxfpPinDiag readDone;
     NTIDGxfpPinDiag irq;
+    NTIDGxfpAcpiProbe acpiProbe;
     char providerName[16];
     char providerHid[16];
 };

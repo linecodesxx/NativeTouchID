@@ -1,6 +1,9 @@
-# Портирование Goodix GXFP5130 в NativeTouchID — этап 1 (разведка и план)
+# Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–2
 
-Статус: **этап 1 завершён, изменения в систему не вносились**.
+Статус: **этап 1 и этап 2 завершены; этапы 3–6 не начаты**. Live-проверка этапа 2
+выполнена через временный OpenCore-профиль на флешке (без установки kext в
+`/Library/Extensions`); read-only probe, `GetVersion` (`0xA8`) и `QueryMcuState`
+(`0xAF→0xAE`) подтверждены на сенсоре.
 
 Цель порта: заставить работать нативный Touch ID (System Settings, sudo/PAM, `ntidctl`)
 с сенсором **Goodix GXFP5130**, подключённым через eSPI-mailbox и GPIO, на macOS 15.8.3
@@ -669,8 +672,8 @@ FDT (`flow/fdt.c`):
 
 | Область | Статус / риск | Что нужно проверить |
 |---|---|---|
-| GPIO доступ | **Блокер**: `VoodooGPIO` не привязан к `INTC1055`; `\_SB.SGOV/GGIV/SHPO` разобраны, но вызов из kext и настройка direction/pad mode не подтверждены | read-only диагностика matching `VoodooGPIO`, `_CRS`; проверить вызов ACPI-методов и `PADCFG0` RMW с проверкой ownership; не писать в `GPI0` вслепую |
-| Live ACPI | Подтверждено: live `DSDT` = `d5169109…` (совпадает с ранним dump), `SPBA`/`GPI0`/`GPCL`/`SHPO`/`SGOV`/`GGIV` разобраны; SSDT дополнительных описаний сенсора не содержат | проверить на живой системе реальные значения `_INI`/`GHPO`/`GGIV`; проверить активные OpenCore ACPI-патчи |
+| GPIO доступ | **Подтверждено read-only live**: ACPI-методы `\_SB` работают через `IOACPIPlatformDevice` `_SB`; `GHPO=1` для write-done/read-done, маски методов `0x1f`, `GPCL` 18 групп; `SGOV`/pulse работают для read-only команд `0xA8` и `0xAF→0xAE`. Не проверены: длинные MP/TLS-обмены, chunked RX, IRQ pin 75, PADCFG RMW | следующий live-этап — MP/TLS-сессия и захват; не писать в `GPI0` и не делать reset/production без плана восстановления |
+| Live ACPI | Подтверждено: live `DSDT` = `d5169109…` (совпадает с ранним dump); `SPBA`/`GPI0`/`GPCL`/`SHPO`/`SGOV`/`GGIV` разобраны; на живой системе `_SB` resolved, `acpi_path=1`, `GHPO=1`, `GGRP=12`, `GINF=0x6a0000`, `GADR=0xfd6a0880`, `GPCL count=18`, `_STA=15` | SSDT дополнительных описаний сенсора не содержат; проверить IRQ-путь и длинные обмены на этапе 3+ |
 | IRQ pin 75 | Для sync RX не обязателен; IRQ-путь сложнее в kext | сначала sync bring-up; IRQ — после стабильного обмена |
 | Тайминги | Linux-тайминги (4000/15000/200000 µs) и busy-wait | измерить на устройстве, не блокировать kext надолго |
 | PSK | `Goodix_Cache.bin` — DPAPI, расшифровка только на Windows; актуальность cache неизвестна | получить `.psk` на Windows-разделе с профилем, проверить TLS handshake; не перезаписывать PSK сенсора |
@@ -719,7 +722,7 @@ FDT (`flow/fdt.c`):
   - отсутствие записи в PSK/config/OTP; система и Windows-раздел не изменены;
   - без GPIO-доступа этап фиксирует результат диагностики и не переходит к этапу 3.
 
-**Статус реализации этапа 2 (без загрузки на живую систему):**
+**Статус реализации этапа 2 (live-проверка выполнена):**
 
 - Добавлен общий ABI `NativeTouchID/common/NativeTouchIDGxfpShared.h`:
   `GXFP5130Service` / `GXFP5130UserClient` (`NTID_GXFP_USER_CLIENT_TYPE
@@ -732,7 +735,19 @@ FDT (`flow/fdt.c`):
   `\_SB.GHPO/GGIV/GGOV/GPC0/GPC1/SGOV`; TX wrapper/seq16/MMIO qword/GPIO
   pulse; sync RX chunk `0xE00`; Goodix body/MP framing/checksum; read-only
   `GetVersion` (`0xA8`) и `QueryMcuState` (`0xAF→0xAE`); строки диагностики
-  пинов в `GetInfo`.
+  пинов и ACPI в `GetInfo`.
+- ACPI scope исправлен по live-диагностике: Apple
+  `AppleACPIPlatformExpert::evaluateObject/evaluateInteger` принимает только
+  4-символьное ACPI-имя относительно scope устройства и возвращает
+  `kIOReturnBadArgument` (`0xe00002c2`) для полного пути длиннее 4 символов.
+  Поэтому `GXFP5130Service` получает `\_SB` как `IOACPIPlatformDevice` через
+  `acpiDevice->getParentEntry(gIOACPIPlane)` (`acpiScopeDevice`) и вызывает
+  `GPCL`, `GHPO`, `GGIV`, `GGOV`, `GPC0`, `GPC1`, `GINF`, `GADR`, `GGRP`,
+  `SGOV` 4-символьными именами относительно него; `_STA` читается на самом
+  `SPBA`. Режим `acpi_path=1` (`kNTIDGxfpAcpiPathSbScope`) подтверждает этот
+  путь. В `GetInfo` добавлены `NTIDGxfpAcpiProbe` (`scopeName`, результаты и
+  значения `GHPO/GGRP/GINF/GADR/GPCL/_STA`) и `methodRet[5]/methodValue[5]`
+  для каждого пина.
 - `GXFP5130UserClient`: открытие разрешено без root (для
   `--list-sensors`/`--probe-only`), `ReadRaw`/`WriteRaw` требуют
   administrator. `ReadRaw` читает mailbox с alignment 8 и лимитом `0xE00`;
@@ -751,11 +766,39 @@ FDT (`flow/fdt.c`):
   `gpio_ready=1`; `--tool info|version|mcu-state|read-raw` — read-only
   утилиты. Полный capture/TLS/enroll/match и non-USB daemon watch пока не
   реализованы (этапы 3–6).
-- Проверено локально: `xcodebuild` kext и `ntidd` (Debug) проходят;
-  `ntidd --list-sensors` выводит оба драйвера; без загруженного kext
-  `--probe-only --sensor gxfp5130` корректно завершается с ошибкой
-  «kernel service not found». Загрузка kext/daemon на живую систему не
-  выполнялась.
+- Временный minimal test kext (`build/gxfp-test`, вне git) линкуется из
+  `NativeTouchID_info.o`, `GXFP5130Service.o`, `GXFP5130UserClient.o` и
+  stub, подписывается ad-hoc и кладётся только в копию профиля
+  `EFI/OC-S0IX-NTID` на флешке. В stub обязательны C-функции `_start`/`_stop`
+  (Mach-O символы `__start`/`__stop`) и `NativeTouchID_kern_start/stop`:
+  без них `kmod_info.start=0`, и ядро отклоняет kext с
+  `module start pointer is outside of kext range`.
+- Live-проверка (18.12.2026, временный профиль на флешке):
+  `kextstat` показывает `com.lzhoang2801.NativeTouchID (1.0.0)`,
+  `ioreg` — зарегистрированный `GXFP5130Service`;
+  `ntidd --probe-only --sensor gxfp5130` возвращает
+  `abi=1 flags=0x7f provider=SPBA hid=GXFP5130 mailbox=0xfe800000/0x1000
+  acpi_path=1 gpio_ready=1`.
+  - write-done: `raw=304 enc=0x090c0010 owned=1 mask=0x1f
+    pad0=0x84000200 pad1=0x00000066`, `ret=[0,0,0,0,0]`,
+    `val=[1,0,0,0x84000200,0x66]`;
+  - read-done: `raw=301 enc=0x090c000d owned=1 mask=0x1f
+    pad0=0x84000200 pad1=0x00000063`, `ret=[0,0,0,0,0]`,
+    `val=[1,0,0,0x84000200,0x63]`;
+  - irq (только read-only диагностика, в sync RX не используется): `raw=75
+    enc=0x0902000b owned=1 mask=0x1f pad0=0x80100101 pad1=0x0000104b`;
+  - `acpi_probe`: `scope=1 name=_SB`, `GHPO=1`, `GGRP=12`,
+    `GINF=0x6a0000`, `GADR=0xfd6a0880`, `GPCL type=1 count=18`, `_STA=15`;
+  - `--tool info`/`--tool version`: прошивка `GF_GCC_EC_20067`, `raw_len=16`,
+    `raw=47465f4743435f45435f323030363700`;
+  - `--tool mcu-state`: `version=2 state_raw=0x00 flags=0x0(none)
+    payload_len=20 reserved=310300000100006300000000000000000b0c`.
+  - `--tool read-raw` без root корректно отказывает с требованием administrator;
+    `WriteRaw`, PSK, TLS, FDT, enroll/match не запускались, сенсор и
+    `/Library/Extensions` не изменялись.
+- Локально `xcodebuild` kext и `ntidd` (Debug) проходят; `--list-sensors`
+  выводит оба драйвера; без загруженного kext `--probe-only --sensor gxfp5130`
+  завершается с ошибкой «kernel service not found».
 
 ### Этап 3 — kext↔daemon bridge и Goodix MP
 

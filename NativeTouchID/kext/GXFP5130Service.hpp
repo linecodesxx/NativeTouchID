@@ -42,9 +42,11 @@ private:
     };
 
     bool parseCrs();
+    bool resolveAcpiScope();
     bool mapMailbox();
     bool mapPin(uint16_t rawPin, PinMapEntry &out);
     void probeAcpiGpio();
+    void probeAcpiMethods();
     void probePinReadOnly(uint32_t rawPin, uint32_t encodedPin, NTIDGxfpPinDiag *diag);
     void releaseResources();
 
@@ -77,6 +79,7 @@ private:
                      uint32_t retryDelayUs);
 
     IOACPIPlatformDevice *acpiDevice {nullptr};
+    IOACPIPlatformDevice *acpiScopeDevice {nullptr};
     IOMemoryMap *mmioMap {nullptr};
     volatile uint8_t *mmioBase {nullptr};
     uint32_t mailboxPhysical {0};
@@ -94,6 +97,7 @@ private:
     uint16_t sequence16 {0x8881U};
     uint32_t flags {0};
     uint32_t acpiPathMode {kNTIDGxfpAcpiPathNone};
+    NTIDGxfpAcpiProbe acpiProbe {};
 
     PinMapEntry irqPin {};
     PinMapEntry writeDonePin {};

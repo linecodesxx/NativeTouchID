@@ -195,6 +195,7 @@ bool GXFP5130Service::start(IOService *provider) {
         IOService::stop(provider);
         return false;
     }
+    resolveAcpiScope();
 
     resourcesReleased = false;
     sequence16 = kSeq16Init;
@@ -226,6 +227,7 @@ bool GXFP5130Service::start(IOService *provider) {
     if (mapMailbox())
         flags |= kNTIDGxfpInfoMmioMapped;
     probeAcpiGpio();
+    probeAcpiMethods();
 
     registerService();
     DBGLOG("gxfp", "GXFP5130Service registered (provider=%s crs=%u mmio=%u gpioReady=%u flags=0x%x)",
@@ -271,6 +273,7 @@ void GXFP5130Service::releaseResources() {
         transportLock = nullptr;
     }
     acpiDevice = nullptr;
+    acpiScopeDevice = nullptr;
 }
 
 void GXFP5130Service::stop(IOService *provider) {
@@ -408,21 +411,46 @@ bool GXFP5130Service::parseCrs() {
            irqPin.valid && writeDonePin.valid && readDonePin.valid;
 }
 
+bool GXFP5130Service::resolveAcpiScope() {
+    acpiScopeDevice = nullptr;
+    if (!acpiDevice)
+        return false;
+    // SPBA is a Device inside Scope (_SB). The G* methods and the GPCL package
+    // are siblings under \_SB, and Apple's evaluateObject only accepts 4-char
+    // names relative to the device scope, so resolve the \_SB ACPI device and
+    // evaluate those names through it.
+    IORegistryEntry *parent = acpiDevice->getParentEntry(gIOACPIPlane);
+    if (!parent) {
+        SYSLOG("gxfp", "ACPI parent of provider is unavailable");
+        return false;
+    }
+    const char *parentName = parent->getName();
+    acpiScopeDevice = OSDynamicCast(IOACPIPlatformDevice, parent);
+    if (!acpiScopeDevice) {
+        SYSLOG("gxfp", "ACPI parent '%s' is not an IOACPIPlatformDevice",
+               parentName ? parentName : "?");
+        return false;
+    }
+    SYSLOG("gxfp", "ACPI scope device resolved: %s", parentName ? parentName : "?");
+    return true;
+}
+
 bool GXFP5130Service::mapPin(uint16_t rawPin, PinMapEntry &out) {
     out.rawPin = rawPin;
     out.encodedPin = 0;
     out.valid = false;
-    if (!acpiDevice)
+    if (!acpiScopeDevice)
         return false;
 
-    // Prefer the DSDT GPCL package (group table) so encoded pin numbers are not hard-coded.
+    // Prefer the DSDT GPCL package (group table) exported under \_SB so
+    // encoded pin numbers are derived from ACPI rather than hard-coded.
     OSObject *obj = nullptr;
-    IOReturn ret = acpiDevice->evaluateObject("GPCL", &obj);
+    IOReturn ret = acpiScopeDevice->evaluateObject("GPCL", &obj);
     if (ret != kIOReturnSuccess || !obj) {
         if (obj)
             obj->release();
         obj = nullptr;
-        ret = acpiDevice->evaluateObject("\\_SB.GPCL", &obj);
+        ret = kIOReturnError;
     }
     if (ret == kIOReturnSuccess && obj) {
         OSArray *groups = OSDynamicCast(OSArray, obj);
@@ -508,7 +536,7 @@ IOReturn GXFP5130Service::acpiEvalInt(const char *method,
                                       bool hasArg1,
                                       UInt64 arg1,
                                       UInt64 *out) {
-    if (!acpiDevice || !method || !out)
+    if (!acpiScopeDevice || !method || !out)
         return kIOReturnNotReady;
     OSObject *params[2] {nullptr, nullptr};
     params[0] = OSNumber::withNumber(static_cast<unsigned long long>(arg0), 32);
@@ -524,44 +552,22 @@ IOReturn GXFP5130Service::acpiEvalInt(const char *method,
     IOItemCount count = hasArg1 ? 2U : 1U;
 
     UInt64 value = 0;
-    IOReturn ret = kIOReturnError;
-    if (acpiPathMode != kNTIDGxfpAcpiPathAbsolute) {
-        ret = acpiDevice->evaluateInteger(method, &value, params, count);
-        if (ret == kIOReturnSuccess) {
-            if (acpiPathMode == kNTIDGxfpAcpiPathNone)
-                acpiPathMode = kNTIDGxfpAcpiPathRelative;
-        }
-    }
-    if (ret != kIOReturnSuccess && acpiPathMode != kNTIDGxfpAcpiPathRelative) {
-        char absName[32];
-        absName[0] = '\\';
-        absName[1] = '_';
-        absName[2] = 'S';
-        absName[3] = 'B';
-        absName[4] = '.';
-        strlcpy(absName + 5, method, sizeof(absName) - 5);
-        ret = acpiDevice->evaluateInteger(absName, &value, params, count);
-        if (ret == kIOReturnSuccess) {
-            if (acpiPathMode == kNTIDGxfpAcpiPathNone)
-                acpiPathMode = kNTIDGxfpAcpiPathAbsolute;
-        }
-    }
+    IOReturn ret = acpiScopeDevice->evaluateInteger(method, &value, params, count);
 
-    if (!hasArg1 && params[0])
+    if (params[0])
         params[0]->release();
-    if (hasArg1) {
-        if (params[0])
-            params[0]->release();
-        if (params[1])
-            params[1]->release();
-    }
-    if (ret == kIOReturnSuccess)
+    if (params[1])
+        params[1]->release();
+    if (ret == kIOReturnSuccess) {
         *out = value;
+        if (acpiPathMode == kNTIDGxfpAcpiPathNone)
+            acpiPathMode = kNTIDGxfpAcpiPathSbScope;
+    }
     return ret;
 }
 
 IOReturn GXFP5130Service::acpiEvalVoid(const char *method, UInt64 arg0, bool hasArg1, UInt64 arg1) {
-    if (!acpiDevice || !method)
+    if (!acpiScopeDevice || !method)
         return kIOReturnNotReady;
     OSObject *params[2] {nullptr, nullptr};
     params[0] = OSNumber::withNumber(static_cast<unsigned long long>(arg0), 32);
@@ -576,34 +582,64 @@ IOReturn GXFP5130Service::acpiEvalVoid(const char *method, UInt64 arg0, bool has
     }
     IOItemCount count = hasArg1 ? 2U : 1U;
 
-    IOReturn ret = kIOReturnError;
-    if (acpiPathMode != kNTIDGxfpAcpiPathAbsolute) {
-        ret = acpiDevice->evaluateObject(method, nullptr, params, count);
-        if (ret == kIOReturnSuccess) {
-            if (acpiPathMode == kNTIDGxfpAcpiPathNone)
-                acpiPathMode = kNTIDGxfpAcpiPathRelative;
-        }
-    }
-    if (ret != kIOReturnSuccess && acpiPathMode != kNTIDGxfpAcpiPathRelative) {
-        char absName[32];
-        absName[0] = '\\';
-        absName[1] = '_';
-        absName[2] = 'S';
-        absName[3] = 'B';
-        absName[4] = '.';
-        strlcpy(absName + 5, method, sizeof(absName) - 5);
-        ret = acpiDevice->evaluateObject(absName, nullptr, params, count);
-        if (ret == kIOReturnSuccess) {
-            if (acpiPathMode == kNTIDGxfpAcpiPathNone)
-                acpiPathMode = kNTIDGxfpAcpiPathAbsolute;
-        }
-    }
+    IOReturn ret = acpiScopeDevice->evaluateObject(method, nullptr, params, count);
 
     if (params[0])
         params[0]->release();
     if (params[1])
         params[1]->release();
+    if (ret == kIOReturnSuccess && acpiPathMode == kNTIDGxfpAcpiPathNone)
+        acpiPathMode = kNTIDGxfpAcpiPathSbScope;
     return ret;
+}
+
+void GXFP5130Service::probeAcpiMethods() {
+    memset(&acpiProbe, 0, sizeof(acpiProbe));
+    if (!acpiScopeDevice)
+        return;
+
+    acpiProbe.scopeResolved = 1;
+    const char *scopeName = acpiScopeDevice->getName();
+    strlcpy(acpiProbe.scopeName, scopeName ? scopeName : "?", sizeof(acpiProbe.scopeName));
+
+    const UInt64 pin = kPinsKnownWriteDone;
+    UInt64 value = 0;
+    acpiProbe.evalGhp = acpiEvalInt("GHPO", pin, false, 0, &value);
+    if (acpiProbe.evalGhp == kIOReturnSuccess)
+        acpiProbe.evalGhpValue = static_cast<uint32_t>(value);
+
+    value = 0;
+    acpiProbe.evalGgrp = acpiEvalInt("GGRP", pin, false, 0, &value);
+    if (acpiProbe.evalGgrp == kIOReturnSuccess)
+        acpiProbe.evalGgrpValue = static_cast<uint32_t>(value);
+
+    value = 0;
+    acpiProbe.evalGinf = acpiEvalInt("GINF", 12U, true, 0U, &value);
+    if (acpiProbe.evalGinf == kIOReturnSuccess)
+        acpiProbe.evalGinfValue = static_cast<uint32_t>(value);
+
+    value = 0;
+    acpiProbe.evalGadr = acpiEvalInt("GADR", 12U, true, 2U, &value);
+    if (acpiProbe.evalGadr == kIOReturnSuccess)
+        acpiProbe.evalGadrValue = static_cast<uint32_t>(value);
+
+    OSObject *gpcl = nullptr;
+    acpiProbe.evalGpcl = acpiScopeDevice->evaluateObject("GPCL", &gpcl, nullptr, 0);
+    if (acpiProbe.evalGpcl == kIOReturnSuccess && gpcl) {
+        if (OSArray *groups = OSDynamicCast(OSArray, gpcl)) {
+            acpiProbe.evalGpclType = 1U;
+            acpiProbe.evalGpclCount = groups->getCount();
+        } else {
+            acpiProbe.evalGpclType = 2U;
+        }
+    }
+    if (gpcl)
+        gpcl->release();
+
+    value = 0;
+    acpiProbe.evalSta = acpiDevice->evaluateInteger("_STA", &value, nullptr, 0);
+    if (acpiProbe.evalSta == kIOReturnSuccess)
+        acpiProbe.evalStaValue = static_cast<uint32_t>(value);
 }
 
 void GXFP5130Service::probePinReadOnly(uint32_t rawPin, uint32_t encodedPin, NTIDGxfpPinDiag *diag) {
@@ -614,26 +650,29 @@ void GXFP5130Service::probePinReadOnly(uint32_t rawPin, uint32_t encodedPin, NTI
     diag->encodedPin = encodedPin;
     if (!encodedPin)
         return;
-    UInt64 value = 0;
-    if (acpiEvalInt("GHPO", encodedPin, false, 0, &value) == kIOReturnSuccess) {
-        diag->hostOwned = value ? 1U : 0U;
-        diag->methodMask |= kNTIDGxfpPinGhpOk;
-    }
-    if (acpiEvalInt("GGIV", encodedPin, false, 0, &value) == kIOReturnSuccess) {
-        diag->inputLevel = value ? 1U : 0U;
-        diag->methodMask |= kNTIDGxfpPinGgivOk;
-    }
-    if (acpiEvalInt("GGOV", encodedPin, false, 0, &value) == kIOReturnSuccess) {
-        diag->outputLatch = value ? 1U : 0U;
-        diag->methodMask |= kNTIDGxfpPinGgovOk;
-    }
-    if (acpiEvalInt("GPC0", encodedPin, false, 0, &value) == kIOReturnSuccess) {
-        diag->padCfg0 = static_cast<uint32_t>(value);
-        diag->methodMask |= kNTIDGxfpPinGpc0Ok;
-    }
-    if (acpiEvalInt("GPC1", encodedPin, false, 0, &value) == kIOReturnSuccess) {
-        diag->padCfg1 = static_cast<uint32_t>(value);
-        diag->methodMask |= kNTIDGxfpPinGpc1Ok;
+
+    static const char *const kMethods[5] {"GHPO", "GGIV", "GGOV", "GPC0", "GPC1"};
+    static const uint32_t kBits[5] {kNTIDGxfpPinGhpOk,
+                                    kNTIDGxfpPinGgivOk,
+                                    kNTIDGxfpPinGgovOk,
+                                    kNTIDGxfpPinGpc0Ok,
+                                    kNTIDGxfpPinGpc1Ok};
+    for (uint32_t i = 0; i < 5U; i++) {
+        UInt64 value = 0;
+        IOReturn ret = acpiEvalInt(kMethods[i], encodedPin, false, 0, &value);
+        diag->methodRet[i] = static_cast<int32_t>(ret);
+        if (ret != kIOReturnSuccess)
+            continue;
+        diag->methodValue[i] = static_cast<uint32_t>(value);
+        diag->methodMask |= kBits[i];
+        switch (i) {
+        case 0: diag->hostOwned = value ? 1U : 0U; break;
+        case 1: diag->inputLevel = value ? 1U : 0U; break;
+        case 2: diag->outputLatch = value ? 1U : 0U; break;
+        case 3: diag->padCfg0 = static_cast<uint32_t>(value); break;
+        case 4: diag->padCfg1 = static_cast<uint32_t>(value); break;
+        default: break;
+        }
     }
 }
 
@@ -972,6 +1011,7 @@ IOReturn GXFP5130Service::getInfo(NTIDGxfpInfoOut *out) {
     out->writeDone = writeDiag;
     out->readDone = readDiag;
     out->irq = irqDiag;
+    out->acpiProbe = acpiProbe;
 
     uint32_t f = flags;
     f &= ~(kNTIDGxfpInfoWriteDoneHostOwned | kNTIDGxfpInfoReadDoneHostOwned |
