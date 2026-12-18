@@ -1,0 +1,768 @@
+# Портирование Goodix GXFP5130 в NativeTouchID — этап 1 (разведка и план)
+
+Статус: **этап 1 завершён, изменения в систему не вносились**.
+
+Цель порта: заставить работать нативный Touch ID (System Settings, sudo/PAM, `ntidctl`)
+с сенсором **Goodix GXFP5130**, подключённым через eSPI-mailbox и GPIO, на macOS 15.8.3
+(на текущей машине проверялась Hackintosh-конфигурация Huawei MateBook).
+
+Ограничения, принятые на этапе 1:
+
+- не менять OpenCore EFI/конфиг, NVRAM, kexts в `/Library/Extensions`, разделы Windows и
+  прошивку сенсора без отдельного подтверждения;
+- не прошивать сенсор и не выполнять опасные persistent-команды (в частности provisioning
+  с перезаписью PSK и production-write);
+- перед `sudo`, загрузкой kext/демона и перезагрузкой согласовывать действия и план
+  восстановления;
+- факты, полученные из исходников Linux-драйверов, отделены от подтверждённых на macOS
+  наблюдений; открытые вопросы перечислены в разделе «Риски и открытые вопросы».
+
+---
+
+## 1. Текущая архитектура NativeTouchID и точки интеграции
+
+### 1.1 Kext
+
+`NativeTouchID.kext` сейчас содержит один сервис `NativeTouchID`, матчущийся на
+`IOResources`. Он не является драйвером сенсора: его задача — патчи/взаимодействие с ACM
+и публикация EOS-моста.
+
+- `NativeTouchID/kext/NativeTouchIDService.{hpp,cpp}` — сервис `IOResources`,
+  публикует `apple-coprocessor-version`, ждёт `IOBSD`.
+- `NativeTouchID/kext/NativeTouchIDUserClient.{hpp,cpp}` — user client с типом
+  `NTID_USER_CLIENT_TYPE` (`0x4E544944`), ABI v2, методы 0..4:
+  `GetStatus`, `SetAvailability`, `GrantMatchCredential`, `PublishEOSBridge`,
+  `UnpublishEOSBridge`.
+- `NativeTouchID/common/NativeTouchIDShared.h` — общий ABI kext/daemon:
+  `NTID_ABI_VERSION = 2`, `NativeTouchIDStatusOut` с флагами
+  `ACMPatched`, `ACMSymbolsReady`, `BiometryEnabled`, `EOSPropertySet`,
+  `EOSNubPublished`.
+- `NativeTouchID/kext/Info.plist` — единственный personality
+  `com.lzhoang2801.NativeTouchID` с `IOProviderClass = IOResources`,
+  `IOUserClientClass = NativeTouchIDUserClient`; зависимости от Lilu и KPI iokit/libkern.
+
+Точка расширения по принятому решению: **отдельный IOKit-сервис внутри существующего
+`NativeTouchID.kext`**, а не изменение ABI существующего сервиса. Это позволяет сохранить
+совместимость `NativeTouchIDUserClient` и одновременно получить отдельный ABI для
+GXFP5130-транспорта.
+
+### 1.2 Daemon
+
+`ntidd` — root-only демон (`NativeTouchID/daemon/core/ntid_daemon_main.cpp`):
+
+- допускает режимы без root: `--list-sensors`, `--probe-only`, `--tool`;
+- в daemon-режиме требует root, открывает `NativeTouchID` UserClient (до 10 попыток с
+  200 ms), проверяет `abiVersion == NTID_ABI_VERSION` и наличие
+  `kNTIDStatusACMPatched`, иначе завершается;
+- сейчас ищет сенсоры только через USB: `NTIDSensorDescriptor.usbMatches` +
+  `IOServiceMatching(kIOUSBDeviceClassName)` / `IOServiceAddMatchingNotification`
+  (`kIOFirstMatchNotification`, `kIOTerminatedNotification`);
+- при обнаружении USB-сенсора вызывает `activateSession(driverID, vendorID, productID,
+  entryID)`: создаёт драйвер через `NTIDSensorRegistry::createByID`, открывает его,
+  запускает `NTIDBridgeResponder` (Unix-сокет `/var/run/ntid.sock`, bridge XPC/plist),
+  настраивает link-local IPv6 на `BM_EOS_INTERFACE_NAME`, выставляет
+  `setAvailability(true)` и публикует EOS-мост;
+- сессия сенсора **не переживает** detach/terminate и перезапускается заново;
+- `NTIDPowerMonitor` вызывает `prepareForSleep()` / `handleWake()` драйвера.
+
+Интерфейс сенсора (`NativeTouchID/daemon/sensors/ntid_sensor.hpp`):
+
+- `INTIDSensorDriver`: `descriptor()`, `probe()`, `open()`, `close()`, `serialNumber()`,
+  `statusSummary()`, `startEnroll()`, `continueEnroll()`, `startMatch()`,
+  `startPresenceDetect()`, `cancelOperation()`, `prepareForSleep()`, `handleWake()`,
+  `handleControlCommand()`, `probeHardwareSummary()`, `runStandaloneTool()`;
+- колбэки: `onFingerDown/Up`, `onCaptureFeedback`, `onEnrollProgress`,
+  `onEnrollCompleted`, `onEnrollFailed`, `onMatchResult`, `onNoMatch`, `onLog`;
+- `NTIDSensorDescriptor` содержит `id`, `displayName`, `vendor`, `usbMatches`,
+  `capabilities`, `enrollSamples`, `serialFallback`;
+- `NTIDSensorInitOptions` содержит `verbose`, `matchedVendorID/ProductID`,
+  `matchedRegistryEntryID`, `driverOptions` (`--opt key=value`).
+
+Реестр (`NativeTouchID/daemon/sensors/ntid_sensor_registry.cpp`):
+
+- зарегистрирован только `goodix533c` (`Goodix GF5288/GM168SEC USB Fingerprint Sensor`,
+  capabilities `MatchOnHost | EncryptedTransport`, 12 samples);
+- `autoSelect()` перебирает драйверы и оставляет первый, чей `probe()` успешен;
+- `formatSensorList()` печатает `usb=none`, если `usbMatches` пуст, и вызывает `probe()`
+  для каждого драйвера;
+- daemon-режим отфильтровывает дескрипторы с пустым `usbMatches`, поэтому ACPI-сенсор
+  сейчас не сможет попасть в `watchedSensors` без изменения модели обнаружения.
+
+### 1.3 Драйвер goodix533c
+
+`NativeTouchID/daemon/sensors/goodix533c/`:
+
+- USB transport и собственный протокол GF5288/533C;
+- PSK читается из `/var/db/NativeTouchID/goodix533c.psk` (32 raw байта или 64 hex);
+- слот `0xBB010002` используется для Windows DPAPI blob; `extract-psk` умеет выгрузить
+  DPAPI blob из слота сенсора для расшифровки на Windows через
+  `Tools/decrypt_psk.bat`;
+- `probeHardwareSummary()` возвращает строку с `psk_sha256=<64 hex>`, которую использует
+  установщик;
+- биометрия: match-on-host, matcher Milan (`libgoodix_milan.a`), хранилище шаблонов
+  `NTIDTemplateStore` (opaque blob на запись, привязан к `driverID`, каталог
+  `/var/db/NativeTouchID/templates`).
+
+### 1.4 TLS-PSK в daemon
+
+`NativeTouchID/daemon/transport/ntid_tls_psk.{hpp,cpp}` реализует **урезанный TLS 1.2
+PSK server**:
+
+- `NTIDTlsPskServer`: PSK 32 байта, cipher
+  `TLS_PSK_WITH_AES_128_CBC_SHA256` (`0x00AE`), состояние `AwaitClientHello` …
+  `Established`/`Failed`;
+- `parseHandshakeMsg()` ожидает одно handshake-сообщение целиком внутри одного TLS
+  record (нет сборки handshake из нескольких record и разбора нескольких сообщений в
+  одном record);
+- `processInput()` обрабатывает handshake и после `Established` больше не принимает
+  данные;
+- `NTIDTlsPskSession`: хранит только client traffic keys (`clientEncKey[16]`,
+  `clientMacKey[32]`, `clientSeq`), умеет только `decryptApplicationRecord()` для
+  полного TLS record с 5-байтным заголовком; API для шифрования server-side записей,
+  потоковой расшифровки/накопления plaintext и обработки фрагментации отсутствует.
+
+Для GXFP5130 это нужно проверить и, вероятно, расширить (см. раздел 7).
+
+### 1.5 Сборка и установка
+
+- Xcode targets: `NativeTouchID` (kext), `ntidd`, `ntidctl`, статическая библиотека
+  `goodix_milan`; `MACOSX_DEPLOYMENT_TARGET = 13.0`;
+- submodule `Dependencies/goodix53x5-libfprint`; `HEADER_SEARCH_PATHS` включают
+  `matcher/milan/compat`;
+- OpenCV и SIGFM в проекте отсутствуют;
+- `Tools/install_daemon.sh`:
+  - ставит `/usr/local/libexec/ntidd`, `/usr/local/bin/ntidctl`,
+    `/Library/LaunchDaemons/com.lzhoang2801.ntidd.plist`;
+  - ищет `sensor_id` через `ntidd --list-sensors` (`present=1`);
+  - ожидает `<sensor_id>.psk` или `<sensor_id>.dpapi` в каталоге скрипта, проверяет
+    SHA-256 PSK по `psk_sha256=` из `--probe-only`;
+  - при наличии Windows-проvisioned custom PSK выгружает `<sensor_id>.dpapi` и просит
+    расшифровать на Windows через `Tools/decrypt_psk.bat`.
+
+---
+
+## 2. Аппаратная часть, ACPI и GPIO
+
+### 2.1 Подтверждённые факты из DSDT dump (не live)
+
+Разобраны два dump по 628265 байт:
+
+- временный `/private/var/folders/.../opencode/acpi-inspect-4610/DSDT.aml`
+  (sha256 начинается на `d5169109…`, содержит `_PS3`);
+- `/Users/line/Documents/Codex/2026-11-22/rfr/work/model/DSDT.aml`
+  (sha256 начинается на `ed8dbd6a…`, содержит `XPS3`).
+
+Они различаются ровно 2 байтами: checksum (offset 10) и один байт по offset `0x10716`
+(`_PS3` vs `XPS3`); SHA-256 обоих валиден. Содержимое `SPBA`/`_CRS` идентично.
+
+ACPI-устройство `SPBA`:
+
+- `_STA = 15`, `_UID = "1"`, `name = "GXFP5130"`, `compatible = "GXFP5130"`;
+- `_CRS` (buffer `0x77`, 4 ресурса: `Memory32Fixed`, `GpioInt` и два `GpioIo`):
+  1. `Memory32Fixed`: `0xFE800000`, length `0x1000`, flags `0x01`;
+  2. `GpioInt` pin **75**: `GNUM(0x0902000B)` → группа 2, base `0x40`, pin `0x0B`;
+     источник `\_SB.GPI0`; `ConnType = Int`, `GeneralFlags = 0x0001`,
+     `IntFlags = 0x0010` (ExclusiveAndWake, Level, ActiveHigh);
+  3. `GpioIo` pin **304**: `GNUM(0x090C0010)` → группа 12, base `0x120`, pin 16;
+     `write-done-gpios`, `ConnType = Io`, `GeneralFlags = 0x0001`,
+     `IntFlags = 0x0002` (OutputOnly, ActiveLow), `PinConfig = 2` (PullDown);
+  4. `GpioIo` pin **301**: `GNUM(0x090C000D)` → группа 12, base `0x120`, pin 13;
+     `read-done-gpios`, те же флаги, что у pin 304.
+
+`_CRS` патчится по offsets `0x23`, `0x46`, `0x69`.
+
+Сверено с ACPICA (`rsserial.c`, `acrestyp.h`): `ACPI_ACTIVE_HIGH = 0`,
+`ACPI_ACTIVE_LOW = 1`; `Level = 0`; `Consumer = 1`; `IoRestriction Output = 2`;
+`PullDown = 2`.
+
+### 2.2 Наблюдения в ioreg (текущая машина)
+
+- `SPBA` — `IOACPIPlatformDevice`, `_STA = 15`, `_UID = "1"`, `name = "GXFP5130"`,
+  `compatible = "GXFP5130"`, `IODeviceMemory = 0xFE800000` length 4096.
+- `GPI0` — `IOACPIPlatformDevice`, `_STA = 15`, `name = "INTC1055"`,
+  4 MMIO-окна по 65536: `0xFD6E0000`, `0xFD6D0000`, `0xFD6A0000`, `0xFD690000`;
+  `IOInterruptControllers = ("io-apic-0")`,
+  `IOInterruptSpecifiers = (<0e00000007000000>)`.
+- В ioreg **не опубликованы** GPIO-ресурсы `_CRS` для `SPBA` как свойства устройства;
+  их можно получить только разбором `_CRS` из kext (как это делает `VoodooI2C`, вызывая
+  `evaluateObject("_CRS")` на `IOACPIPlatformDevice`).
+- Загружены `org.coolstar.VoodooGPIO 1.1`, `VoodooI2C 2.9.1`, `VoodooI2CServices`,
+  `VoodooI2CHID`, `Lilu 1.7.3`, `ECEnabler`, `AppleACPIEC`.
+- `NativeTouchID.kext` на момент разведки не загружен.
+- `VoodooGPIO.kext/Contents/Info.plist`: personality
+  `VoodooGPIOTigerLakeLP` (`IOClass = VoodooGPIOTigerLakeLP`,
+  `IONameMatch = ["INTC1055"]`, `IOProviderClass = IOService`), но в IOService tree
+  экземпляров `VoodooGPIO*` нет (по IOKitDiagnostics все классы VoodooGPIO = 0).
+  Исходники VoodooGPIO локально отсутствуют (пустой submodule). Копии
+  `VoodooGPIO.kext` в бэкапах/OC-папках на Desktop не исследовались.
+
+### 2.3 Ключевой блокер и варианты
+
+**Не подтверждён способ управления тремя GPIO (pin 75/304/301) из macOS.** Без
+`write-done`/`read-done` (два output GPIO) обмен с сенсором невозможен. Для первого
+sync-этапа IRQ pin 75 можно не использовать (см. раздел 3), но два output GPIO
+обязательны.
+
+Возможные пути (требуют проверки на этапе 2):
+
+1. **Через `VoodooGPIO`**: если удастся выяснить, почему `VoodooGPIOTigerLakeLP` не
+   создается для `INTC1055` (несовпадение provider/ACPI, отсутствие нужной версии
+   драйвера, проблемы с `IOService` matching), и получить экземпляр `VoodooGPIO` с API
+   управления пинами. Исходников локально нет — сначала нужен read-only анализ
+   бинарника/plist и диагностика IOKit matching.
+2. **Прямой MMIO к контроллеру `GPI0`**: технически возможен, но без документации на
+   регистры Tiger Lake LP GPIO и без учёта power/ownership/clocks это рискованно и
+   может конфликтовать с прошивкой/другими ОС. Не делать без подтверждённого описания
+   регистров и отдельного согласования.
+3. **ACPI-методы/сторонний helper**: проверить, есть ли в DSDT методы `SHPO`/`GPCL` и
+   что они делают; использовать только если это безопасный и документированный путь.
+
+`VoodooI2CDeviceNub` — рабочий образец разбора `_CRS` из kext: он вызывает
+`evaluateObject("_CRS")` на `IOACPIPlatformDevice`, парсит ACPI resources
+(`VoodooI2CACPIResourcesParser::parseACPIGPIO`) и ищет GPIO-контроллер через
+`IOService::serviceMatching("VoodooGPIO")` / `waitForMatchingService`. Это можно
+повторить для получения индексов GPIO и IRQ, но не заменяет отсутствующий драйвер
+контроллера.
+
+Живой ACPI dump независимо не снимался; не подтверждено, что live-пространство
+байт-в-байт совпадает с проанализированными dump'ами, хотя `_CRS` `SPBA` в обоих
+известных dump идентичен.
+
+---
+
+## 3. Транспорт eSPI mailbox
+
+Источник: `research/gxfp5130-linux/kernel/transport/` (`gxfp_espi_tx.c`,
+`gxfp_espi_rx_sync.c`, `gxfp_espi_rx_irq.c`, `gxfp_espi_common.c`),
+`kernel/hw/gxfp_gpio.c`, `gxfp_mmio.c`.
+
+### 3.1 MMIO и TX
+
+- Mailbox MMIO: `0xFE800000`, размер `0x1000`; доступ qword-ами (8 байт), с barrier
+  после записи/чтения.
+- TX-буфер: максимум `0x200` байт.
+- Формат TX-обёртки: `8 + mp_len + pad`, `pad` до выравнивания `mp_len` на 8:
+  - `[0] = 0xF0` (magic);
+  - `[1..2]` = `mp_len` little-endian uint16;
+  - `[3] = (b0 + b1 + b2) & 0xFF`;
+  - `[4..5]` = `seq16` little-endian;
+  - `[6..7]` = два нулевых байта;
+  - `[8..]` = MP frame;
+  - хвост дополнен нулями до 8-байтной границы.
+- `seq16` инициализируется `0x8881` и перед каждой записью инкрементируется
+  (`atomic_inc_return & 0xFFFF`).
+- После записи qword-ами — импульс `write-done`:
+  `0` → 50 µs → `1` → 4000 µs → `0` → 200 µs.
+- `gxfp_espi_xfer()` после TX ждёт 1000 µs и вызывает **синхронное** чтение RX.
+
+### 3.2 RX
+
+- Окно RX: offset `0x200` от начала mailbox, максимум `0xE00` байт (читается
+  qword-ами).
+- MP head: `[flags = type << 4][len16 LE][sum]`,
+  `sum = (b0 + b1 + b2) & 0xFF`; типы `0xA` (CMD), `0xB` (TLS), `0xC` (NOTICE);
+  `mp_len < 0x6C00`; `total = 4 + mp_len`.
+- Sync RX (`gxfp_espi_read_assemble`):
+  - читает первый chunk окна, без полной валидации head (в sync-пути `validate_head =
+    false`, но `mp_len` извлекается и `total` проверяется на границы `rx_cap`);
+  - для каждого следующего chunk: `pulse(read-done)` (1 → 50 µs → 0 → 200 µs
+    clear delay) + ожидание `15000 µs` (`GXFP_DEFAULT_TIMEOUT_US`), читает chunk;
+  - в конце — ещё один impulse `read-done`;
+  - ошибка/таймаут приводят к `-EIO` / `-EMSGSIZE` / `-EBADMSG`.
+- IRQ RX (`gxfp_espi_rx_irq.c`):
+  - Linux использует threaded IRQ с `IRQF_ONESHOT | IRQF_NO_AUTOEN`, fallback на
+    `IRQF_TRIGGER_HIGH`;
+  - IRQ включается только после успешного старта;
+  - по прерыванию валидирует head (`validate_head = true`), читает chunks, по
+    завершении ставит `read_done = 1`, кладёт tap в rxq, затем thread сбрасывает
+    `read_done = 0`.
+- Для первого bring-up можно опираться на **sync RX** и не трогать IRQ pin 75, но
+  это всё равно требует `write-done` и `read-done`.
+
+### 3.3 Linux UAPI как ориентир для разреза kext/daemon
+
+`/dev/gxfp` (Linux):
+
+- `open` требует `CAP_SYS_ADMIN`, допускается один reader;
+- `write`: `[gxfp_tx_pkt_hdr][payload]`, где `mp_flags = type << 4`, payload ≤ 508;
+  драйвер сам добавляет MP header;
+- `read`: `[gxfp_tap_hdr 32 байта][MP payload]`, поля заголовка: `len`, `type`,
+  `_rsvd0`, `ts_ns`, `head16[16]` (первые 16 байт payload); максимум payload
+  128 KiB;
+- `poll` и ioctl `GXFP_IOCTL_FLUSH_RXQ`.
+
+Это хорошая модель для нового macOS UserClient: kext отвечает за MMIO/GPIO/IRQ и
+формирование tap-записей, daemon — за Goodix-протокол, TLS и алгоритмы.
+
+---
+
+## 4. Протокол Goodix и команды
+
+Источник: `research/gxfp5130-linux/libfprint/libfprint/drivers/gxfpmoc/`
+(`src/proto`, `src/cmd`, `src/flow`, `include/gxfp/proto/goodix_cmd.h`).
+
+### 4.1 Каналы и команды
+
+- MP type: `CMD = 0x0A`, `TLS = 0x0B`, `NOTICE = 0x0C`.
+- Команды:
+  - `0x01` — SEND_NOP / protocol init (используется в recovery);
+  - `0x0E` — NOTIFY_POWER_STATE;
+  - `0x20` — GET_IMAGE (async capture, payload `01 00` в автоматическом режиме);
+  - `0x32` — FDT_DOWN, `0x34` — FDT_UP, `0x36` — FDT_MODE,
+    `0xDA` — FDT_STATUS;
+  - `0x82` — REG_READ;
+  - `0x90` — UPLOAD_CONFIG_MCU (ожидается ACK `0xB0`);
+  - `0xA1` — RESET_DEVICE (flags: MCU/SENSOR);
+  - `0xA6` — READ_OTP;
+  - `0xA8` — версия (payload `01`, в ответе ASCII-версия);
+  - `0xAE`/`0xAF` — QUERY/TRIGGER_MCU_STATE: запрос `0xAF` с payload
+    `55 <u16 timestamp>` и ожиданием ответа `0xAE`; ответ 20 байт:
+    версия (byte 0), флаги (byte 1: bit0 POV image valid, bit1 TLS connected,
+    bit3 locked и др.), счётчики изображений (byte 2), поля 3..8, 9..14, 15, 16..19;
+  - `0xB0` — ACK;
+  - `0xD0` — TLS_SERVER_INIT (payload `00 00`, async);
+  - `0xD1` — D1 (unstick TLS);
+  - `0xD2` — SET_SLEEP_MODE;
+  - `0xD4` — TLS_UNLOCK (ожидает ACK; в userspace timeout 500 ms, в kernel
+    `reset.c` — 15000 µs; расхождение нужно проверить на устройстве);
+  - `0xD5` — TLS_UNLOCK_FORCE (async);
+  - `0xE0` — PRODUCTION_WRITE_MCU (ожидает тот же cmd, timeout 2000 ms, 4 попытки);
+  - `0xE4` — PRESET_PSK_READ (payload 8 байт: `u32 data_type`; ответ:
+    `payload[0] == 0`, `u32 data_type` на +1, `u32 len` на +5, data на +9;
+    ожидается тот же cmd, 4 попытки × 2000 ms).
+
+`goodix_xfer` в `gxfpmoc` отправляет frame как `GOODIX_MP_TYPE_CMD` и ждёт
+`GOODIX_MP_TYPE_CMD` с нужной командой (селектор по cmd).
+
+### 4.2 Startup / recovery / shutdown
+
+По `kernel` и `gxfpmoc`:
+
+- startup: задержка 150 ms; до 3 попыток `get_version` (20 ms между), затем
+  `query_mcu_state`; при ошибке версии — `recover_session(unstick_tls=1)` и повтор
+  `get_version`;
+- shutdown: `NOTIFY_POWER_STATE` (state 1) + sleep cleanup `D2`;
+- recovery:
+  - kernel-путь: power notify 1 (до 3 попыток), ожидание 200000 µs;
+    опционально protocol init (`0x01`), TLS unlock (`0xD4`), sleep cleanup (`0xD2`,
+    post-delay 200 ms), reset (`0xA1`) flags `0x03` (MCU|SENSOR) до 6 попыток с
+    500 ms, ожидание 200000 µs;
+  - userspace `gxfp_device_recovery()` (`device_recovery.c`): flush rxq, notify
+    power, при `unstick_tls` — `D1`, NOP, TLS unlock; затем `SET_SLEEP_MODE`;
+    при `reset_flag` — reset device; flush rxq;
+  - reset не должен выполняться вслепую: на этапе 2 — только read-only команды
+    (`0xA8`, `0xAE`, `0x82`/`0xA6` при необходимости), без `0xA1`, `0xE0` и
+    provisioning.
+
+Открытый вопрос: таймауты и точные задержки Linux-реализаций могут отличаться от
+поведения реального сенсора на этой машине; проверять по трассам.
+
+---
+
+## 5. TLS-PSK, сессия, FDT и изображения
+
+### 5.1 TLS-PSK
+
+Источники: `tls_engine_mbedtls.c`, `tls_service.c`, `tls_cmd.c`, `PSK.md`.
+
+- mbedTLS server, **TLS 1.2 only**, PSK 32 байта, identity `Client_identity`, cipher
+  по умолчанию PSK AES128-CBC-SHA256.
+- Отправка TLS: каждое complete TLS record упаковывается в MP
+  `GOODIX_MP_TYPE_TLS` (`0x0B`), `send_tls_record_cb` вызывает
+  `gxfp_dev_send_packet(type=0x0B, rec, rec_len)`; rxq 256 KiB.
+- `tls_service_init`: `gxfp_cmd_tls_server_init` (`0xD0`, payload `00 00`, async),
+  состояние `CONNECTING`, handshake timeout 20 s; после handshake (если
+  `manual_pending_request == false`) автоматически вызывает `gxfp_cmd_get_image`
+  (`0x20`, payload `01 00`).
+- TCP/TLS plaintext: `mbedtls_ssl_read` вытягивает plaintext через `bio_recv`
+  (rxq_pop); plaintext сканируется `gxfp_plain_scan_for_nonpov_image_chunks`.
+- `tls_service_feed_tap_record`: для `hdr->type == 0x0B` передаёт payload в
+  `gxfp_tls_engine_feed_cipher_record`; для других типов — в общий разбор событий.
+
+### 5.2 Извлечение изображения из TLS plaintext
+
+- Ищутся non-POV image chunks: Goodix body: старшая тетрада `cmd == 2`,
+  `payload_len >= 5`, `payload[0] != 0xAA`.
+- 5-байтный заголовок изображения, тело и CRC32-MPEG2 в последних 4 байтах;
+  проверка CRC в image sink (`algo/image/plain.c`):
+  `expected = b[-2] << 24 | b[-1] << 16 | b[-4] << 8 | b[-3]`
+  (порядок байт специфичен для Linux-реализации).
+- `gxfp_plain_image_sink_extract` возвращает `out_hdr[5]`, `out_body`,
+  `out_body_len`.
+
+### 5.3 Сессия и FDT
+
+`flow/session.c`:
+
+- `session_open`:
+  1. открывает устройство, flush rxq;
+  2. читает chip ID; если `chip_id == 0x2208` —
+     `session_apply_milanl_cfg`: read OTP (`0xA6`), parse OTP cfg
+     (`tcode`/`fdt_delta`/`dac`), default cfg template + OTP patch, checksum,
+     upload config (`0x90`, ожидание ACK `0xB0`);
+  3. требует ровно 32 байта PSK, инициализирует TLS service (`0xD0`);
+  4. FDT flow init, применяет `fdt_delta` из OTP;
+- `activate`: TLS handshake → `FDT_MODE_WAIT_UP`; после FDT UP — dark capture
+  (`GET_IMAGE`), decode, сохранение dark frame, `FDT_MODE_IDLE`, `activate_complete`;
+- `capture`: запрос `GET_IMAGE` → plaintext scan → decode → `FPN` subtract dark +
+  stretch → `image_ready`;
+- `await_finger_off`: `FDT_MODE_WAIT_UP`; `await_finger_on`: `FDT_MODE_WAIT_DOWN`;
+  WAIT_UP retry budget 20 × 750 ms (~15 s);
+- `wait`/`poll` event loop ходит в `gxfp_tls_service_step`, забирает tap-записи
+  (CMD/NOTICE/TLS), обновляет FDT и вызывает callbacks.
+
+FDT (`flow/fdt.c`):
+
+- modes: `IDLE`, `WAIT_UP`, `WAIT_DOWN`;
+- команды: `0x36` mode, `0x32` down, `0x34` up;
+- статусы: `0x0002` down→up base, `0x0200` up, `0x0080`/`0x0082` reverse и др.;
+- базовые таблицы `up_table_5130`/`down_table_5130` — 24 байта (10 entries),
+  encoding с `FDT_UP_DEFAULT_OFFSET 0x15`, `FDT_UP_NOTOUCH_FALLBACK 0x1300`,
+  `dac_offset` из OTP (`tcode`/`fdt_delta`);
+- `feed_record` обрабатывает FDT_STATUS/DOWN/MODE/UP из CMD/NOTICE.
+
+### 5.4 Декодирование изображения и FPN
+
+`src/algo/image/decoder.c`:
+
+- авто-детект режимов:
+  - `MILANG_RAW`: `0x36 × 0xB0` (54 × 176), packed `0x39C0`;
+  - `MILANG_NAV`: `0x36 × 0x10` (54 × 16), packed `0x0540`;
+  - `CHICAGOH_RAW`: `0x40 × 0x50` (64 × 80), packed `0x1E00`;
+  - `CHICAGOH_NAV`: `0x40 × 0x19` (64 × 25), packed `0x0960`;
+  - U16LE-варианты: `0x2800` / `0x0C80`;
+- допускаются длины: точная, `+4` (CRC tail), `+5` (header), `+5+4`;
+- Milan 12-bit: nibble unpack, column-major → row-major transpose;
+- Chicago 12-bit: с transpose, кроме `payload_len == 0x960`, либо U16LE.
+
+`src/algo/image/fpn.c`:
+
+- для каждого пикселя — абсолютная разница с dark frame;
+- затем глобальный линейный stretch в 0..4095 по min/max внутренних пикселей
+  `[1..rows-2][1..cols-2]`.
+
+Размер итогового изображения в libfprint-драйвере GXFP: `img_width = 176`,
+`img_height = 54`; 12-bit пиксели конвертируются в 8-bit `(p * 255) / 4095` для
+`FpImage`.
+
+---
+
+## 6. PSK и provisioning
+
+- GXFP5130 использует 32-байтный PSK для TLS-PSK. Сенсор хранит PSK в
+  provisioning blob `BB010002`.
+- `Goodix_Cache.bin` на `/Volumes/Untitled/ProgramData/Goodix/` (332 байта, mtime
+  Jun 8 2024) проверен read-only: 324-байтный Windows DPAPI blob + 8-байтный
+  trailing `seed8`, версия blob 1, provider GUID
+  `df9d8cd0-1501-11d1-8c7a-00c04fc297eb`, master key version 1, master key GUID
+  `c7a89b51-1143-4bde-bc09-e01e5bcdb8d6`, flags `0x4`, description 64 байта
+  `"This is the description string.\0"`, `algCrypt = 0x6610` (AES-256),
+  `algCryptLen = 256`, saltLen 32, hmacKeyLen 0, `algHash = 0x800e`, hashLen 512,
+  hmac2KeyLen 32, dataLen 48 (32 байта PSK + padding), signLen 64. Формат
+  соответствует `tools/unseal_bb010002.py`.
+- **На macOS этот blob расшифровать нельзя**: нужен Windows DPAPI
+  (`CryptUnprotectData` с профилем Windows-пользователя). `Tools/decrypt_psk.bat`
+  расшифровывает `.dpapi` на Windows в `.psk`.
+- **Актуальность cache не подтверждена** (mtime Jun 8 2024): не факт, что PSK
+  сенсора до сих пор совпадает с сохранённым blob.
+- Linux-путь (`gxfp_psk_tool --build-bb010002` + `--upload-bb010002`) генерирует и
+  **перезаписывает PSK сенсора**, что ломает Windows Hello. Без явного согласия
+  этот путь не использовать.
+- `Goodix_Cache.bin` и любые PSK/DPAPI материалы не коммитить и не логировать;
+  в логах допускается только SHA-256/идентификаторы, но не raw bytes.
+- Существующий `install_daemon.sh` ожидает `<sensor_id>.psk`/`.dpapi` и
+  `psk_sha256=` в `--probe-only`; для GXFP5130 нужно решить, как хранить PSK
+  (`/var/db/NativeTouchID/gxfp5130.psk`, 32 raw или 64 hex, права 0600 root) и
+  как проверять соответствие PSK сенсору без раскрытия секрета.
+
+---
+
+## 7. Матчер и биометрические требования
+
+- libfprint GXFP-драйвер (`drivers/gxfp.c`): `img_width = 176`, `img_height = 54`,
+  `DEFAULT_ENROLL_SAMPLES = 16`, scan type `press`, алгоритм SIGFM.
+- PSK raw32 читается из `/var/lib/fprintd/gxfp/psk_raw32.bin` или из переменной
+  `FP_GXFP_PSK` (в нашей port-архитектуре — из защищённого файла daemon).
+- SIGFM (`libfprint/sigfm/sigfm.cpp`):
+  - OpenCV SIFT + CLAHE (`clipLimit = 2.0`, tiles `4 × 4`);
+  - `BFMatcher` с kNN = 2, ratio test `0.85`, `min_match = 5`,
+    angle tolerance `0.10 rad`, length_match `0.05`;
+  - C API: `sigfm_extract`, `sigfm_match_score`, `sigfm_serialize_binary`,
+    `sigfm_deserialize_binary`, `sigfm_keypoints_count`, `sigfm_copy_info`,
+    `sigfm_free_info`;
+  - сериализация — бинарный формат (keypoints + descriptors).
+- В NativeTouchID сейчас нет OpenCV и SIGFM; используется `libgoodix_milan.a`
+  (matcher Milan). Для GXFP нужен отдельный matcher/template-формат, не
+  смешивающийся с 533C. `NTIDTemplateStore` уже изолирует шаблоны по `driverID`,
+  поэтому хранить SIGFM-blob можно как opaque bytes, но:
+  - нужно добавить зависимость OpenCV + SIGFM в сборку (или реализовать
+    совместимый алгоритм/сериализацию без OpenCV — отдельное решение);
+  - **лицензии**: корень `gxfp5130-linux` — GPL-2.0, `libfprint/COPYING` —
+    LGPL-2.1, `sigfm.cpp` — LGPL-2.1, `gxfpmoc/LICENSE` — MIT.
+    NativeTouchID — BSD-3-Clause. Перед копированием кода нужно юридически
+    проверить совместимость LGPL-2.1/OpenCV с лицензией проекта и способом
+    линковки; при необходимости писать собственную реализацию по описанию
+    алгоритма либо подключать как отдельную динамическую библиотеку с
+    соблюдением LGPL-требований.
+
+---
+
+## 8. Целевая архитектура порта (предложение к этапам 2–5)
+
+Разделение по аналогии с Linux kernel + userspace:
+
+### 8.1 Kext: новый сервис `GXFP5130` внутри `NativeTouchID.kext`
+
+Новый IOKit-сервис (условное имя `GXFP5130Service`, отдельный UserClient с
+собственным типом/ABI) отвечает только за транспорт:
+
+- матчинг `IOACPIPlatformDevice` `SPBA` (проверить реальный `_HID`/`name`/
+  `compatible` и свойства; не трогать `NativeTouchID` personality);
+- разбор `_CRS` через `IOACPIPlatformDevice::evaluateObject("_CRS")` по образцу
+  `VoodooI2C`: извлечь MMIO-окно `0xFE800000`/`0x1000`, GPIO-ресурсы (pin 75/304/301)
+  и IRQ-спецификатор;
+- реализация GPIO backend: сначала попытаться найти рабочий `VoodooGPIO` для
+  `INTC1055`; если недоступен — остановиться на диагностике, не писать в
+  неизвестные MMIO-регистры `GPI0` без подтверждённой документации;
+- отображение MMIO mailbox (`IOMemoryMap`/`mapDeviceMemoryWithIndex`), qword
+  read/write с barrier;
+- TX-обёртка (`0xF0`, len, checksum, seq16 `0x8881`, padding) и импульс
+  `write-done`;
+- RX sync (окно `0x200`/`0xE00`, chunks, `read-done` pulse, таймауты) и, позже,
+  IRQ-путь (pin 75) с очередью tap-записей;
+- UserClient ABI для daemon:
+  - `GetInfo` (версия ABI, MMIO/GPIO состояние, статус IRQ);
+  - `SendMP(type, flags, payload)` → TX + ожидание/чтение RX (или раздельные
+    `Write`/`Read` как в Linux UAPI);
+  - `ReadTap`/`Poll` (tap header + payload, `FlushRxq`);
+  - опционально `RequestIRQ` / асинхронное ожидание tap-записей;
+  - права: доступ только root/administrator (как у существующего UserClient).
+- Все длительные паузы (4000 µs, 15000 µs, 200000 µs) реализовать с учётом
+  контекста: короткие — `IODelay`, длинные — в sleepable-пути daemon/через
+  разбиение, не блокируя прерывания и систему без необходимости.
+
+Почему транспорт в kext, а протокол/TLS в daemon:
+
+- MMIO и GPIO должны быть под контролем kext, как в Linux;
+- TLS-PSK, Goodix framing, FDT и декодирование изображений проще и безопаснее
+  держать в userspace (уже есть C++/CommonCrypto, отладка, тесты);
+- daemon уже владеет `NTIDSensorDriver` и bridge responder.
+
+### 8.2 Daemon: новый драйвер `gxfp5130`
+
+- новый каталог `NativeTouchID/daemon/sensors/gxfp5130/` с драйвером
+  `NTIDGxfp5130Sensor`:
+  - `descriptor()`: id `gxfp5130`, display name, vendor Goodix, capabilities
+    `MatchOnHost | EncryptedTransport`, `enrollSamples = 16`, serial fallback;
+  - `probe()`: через UserClient проверить наличие сервиса/сенсора (без записи в
+    сенсор; на этапе 2 — read-only `GetInfo`/версия);
+  - `open()`: загрузить PSK, инициализировать транспорт, выполнить startup
+    sequence, открыть сессию, активировать TLS/FDT;
+  - `startMatch`/`startEnroll`/`startPresenceDetect`: FDT-ожидание пальца,
+    `GET_IMAGE`, декодирование, FPN, SIGFM, вызовы callbacks;
+  - `handleControlCommand()`: диагностические команды (`status`, `version`,
+    `capture` в отладочном режиме, `recover` только по явному разрешению);
+  - `prepareForSleep()`/`handleWake()`: power notify/sleep cleanup/recovery в
+    соответствии с проверенным протоколом.
+- расширить модель обнаружения:
+  - либо добавить в `NTIDSensorDescriptor`/registry признак non-USB target
+    (ACPI/IOKit service name) и в `ntid_daemon_main.cpp` watch по
+    `IOServiceMatching(GXFP service)` + notifications, не ломая USB-путь;
+  - либо отдельный watcher для `GXFP5130` service с тем же lifecycle
+    `activateSession`/`deactivateSession`.
+- расширить `formatSensorList()`/`--list-sensors`, чтобы GXFP5130 отображался
+  без `usb=...` (например, `transport=acpi`), и `probeHardwareSummary()` для
+  `psk_sha256=`/версии.
+- `NTIDTemplateStore` и `NTIDBridgeResponder` уже ключуются по `driverID`,
+  поэтому новый драйвер сможет использовать существующий enroll/match/bridge
+  поток без смешения шаблонов с 533C; нужно проверить, что matcher-вызовы в
+  responder не завязаны жёстко на Milan API.
+
+### 8.3 Расширение TLS-PSK
+
+Для GXFP5130 нужно проверить/добавить в `ntid_tls_psk`:
+
+- накопление входящих TLS record'ов и handshake-сообщений across records,
+  разбор нескольких handshake-сообщений в одном record (фрагментация и
+  coalescing);
+- обработку данных после `Established`: расшифровку application records
+  потоково с сохранением `clientSeq` и накоплением plaintext, включая
+  несколько record'ов в одном MP payload и разбиение MP payload по record'ам;
+- при необходимости — шифрование server application records (проверить по
+  трассе, шлёт ли Linux-host данные по TLS в GXFP-сценарии; по коду
+  `tls_service.c` изображения идут от сенсора к host, а команды — по CMD);
+- обработку ошибок/закрытия TLS, повторный handshake после recovery;
+- тестовые векторы TLS 1.2 PSK для unit-тестов без сенсора.
+
+---
+
+## 9. Риски и открытые вопросы
+
+| Область | Статус / риск | Что нужно проверить |
+|---|---|---|
+| GPIO доступ | **Блокер**: `VoodooGPIO` не привязан к `INTC1055`, способ управления pin 75/304/301 не подтверждён | read-only диагностика matching `VoodooGPIO`, `_CRS`; поиск документации/исходников; не писать в `GPI0` вслепую |
+| Live ACPI | Dumps не live; различия двух dump'ов: `_PS3`/`XPS3` + checksum; `SPBA._CRS` идентичен | снять read-only ACPI dump на живой системе либо проверить свойства через ioreg/ACPI kext |
+| IRQ pin 75 | Для sync RX не обязателен; IRQ-путь сложнее в kext | сначала sync bring-up; IRQ — после стабильного обмена |
+| Тайминги | Linux-тайминги (4000/15000/200000 µs) и busy-wait | измерить на устройстве, не блокировать kext надолго |
+| PSK | `Goodix_Cache.bin` — DPAPI, расшифровка только на Windows; актуальность cache неизвестна | получить `.psk` на Windows-разделе с профилем, проверить TLS handshake; не перезаписывать PSK сенсора |
+| TLS | Текущий `NTIDTlsPskServer` не потоковый и не поддерживает фрагментацию/шифрование server app | расширить и покрыть тестами; проверить реальные TLS records от сенсора |
+| Команды | Таймауты `D4` расходятся (500 ms userspace vs 15000 µs kernel) | подтвердить на трассе; не выполнять reset/production без подтверждения |
+| Прошивка/PSK сенсора | `E0`, `BB010002` upload, `A1` reset могут изменить состояние | на ранних этапах только read-only (`A8`, `AE`, `82`/`A6` с осторожностью); recovery — только с планом восстановления |
+| OpenCV/SIGFM | Нет зависимости; лицензии LGPL-2.1 / GPL-2.0 upstream | решить: отдельная LGPL-библиотека/собственная реализация; проверить лицензионную совместимость |
+| Matcher | Текущий responder использует Milan-API; template store opaque | проверить абстракцию matcher в responder и формат шаблонов SIGFM |
+| Kext/daemon ABI | Новый UserClient должен быть независим от ABI v2 | версионировать новый ABI, проверять в daemon |
+| Daemon gating | daemon выходит без ACM patch и не смотрит ACPI-сенсоры | расширить standby/discovery; проверить на целевой macOS 15.8.3 |
+| Установщик | `install_daemon.sh` ожидает USB presence и `psk_sha256=` | адаптировать probe/list/PSK-check для GXFP, сохранить совместимость 533C |
+| Код/лицензии | Исходники Linux — справочные, лицензии отличаются от BSD-3-Clause проекта | не копировать дословно без проверки; фиксировать происхождение кода |
+
+---
+
+## 10. Поэтапный план этапов 2–6
+
+Каждый этап завершается коммитом в ветке `feat/gxfp5130`, отчётом и проверкой без
+изменения системы, пока явно не согласованы загрузка kext/daemon, `sudo` или
+перезагрузка.
+
+### Этап 2 — низкоуровневый транспорт и read-only probe
+
+Цель: доказать, что macOS-kext может управлять транспортом GXFP5130 и читать
+идентификацию сенсора, не меняя его состояние.
+
+- Реализовать в `NativeTouchID.kext` новый сервис + UserClient (без изменения ABI v2
+  существующего сервиса):
+  - matching `SPBA` / разбор `_CRS`;
+  - backend GPIO (сначала проверить `VoodooGPIO`; при недоступности — остановиться на
+    диагностике, не писать напрямую в `GPI0`);
+  - MMIO map, TX wrapper, sync RX, tap-очередь/чтение;
+  - read-only команды `GetInfo`, `Version` (`0xA8`), `QueryMcuState` (`0xAE`/`0xAF`);
+  - метод `ReadRaw`/`WriteRaw` для диагностики с ограничениями и правами root.
+- Добавить в daemon минимальный standalone-путь `--probe-only --sensor gxfp5130`
+  (без запуска полного daemon/bridge), печатающий версию прошивки/чип и состояние
+  MCU, без PSK и без изменения сенсора.
+- Подготовить план восстановления перед любой загрузкой kext (бэкап текущего
+  состояния kext/LaunchDaemons, способ загрузиться без нового kext, проверка
+  `kextstat`, `-ntidoff`).
+- Критерии приёмки:
+  - `xcodebuild` проходит;
+  - после согласованной загрузки: `SPBA` найден, MMIO читается, `write-done`/
+    `read-done` подтверждены осциллографом/логом (или косвенно стабильными
+    ответами), `0xA8` возвращает версию, `0xAF→0xAE` возвращает MCU state;
+  - отсутствие записи в PSK/config/OTP; система и Windows-раздел не изменены;
+  - без GPIO-доступа этап фиксирует результат диагностики и не переходит к этапу 3.
+
+### Этап 3 — kext↔daemon bridge и Goodix MP
+
+Цель: стабильный обмен MP-кадрами CMD/NOTICE через UserClient.
+
+- Реализовать в daemon слой `gxfp` transport (`send_mp`, receive tap records,
+  flush, timeouts) и протокол `goodix_xfer` с селектором ответа по cmd.
+- Реализовать базовые команды startup: `0xA8`, `0xAE`, `0x82`/`0xA6` (только
+  read-only), `0x90`/`0x20`/`0xD*` пока не вызывать без отдельного согласования.
+- Добавить `gxfp5130` драйвер в registry и non-USB discovery/watch в daemon,
+  `--list-sensors` с `transport=acpi`; аккуратно сохранить USB-путь 533C.
+- Добавить unit-тесты framing/checksum/MP parser на синтетических векторах.
+- Критерии приёмки:
+  - `ntidd --list-sensors` показывает `gxfp5130 present=1`, `goodix533c` не сломан;
+  - `--probe-only` через daemon возвращает версию/MCU state через kext;
+  - в логах только метаданные, без PSK;
+  - тесты framing/MP проходят в CI/локально.
+
+### Этап 4 — TLS-PSK, сессия, FDT, захват и декодирование изображения
+
+Цель: получить стабильный захват изображения с GXFP5130 и сохранить его для
+диагностики, ещё без биометрического matcher.
+
+- Расширить `ntid_tls_psk`:
+  - streaming handshake с фрагментацией/coalescing, повторный handshake;
+  - потоковая расшифровка application records и накопление plaintext;
+  - unit-тесты на TLS 1.2 PSK (RFC/сгенерированные векторы) и на разрезанные
+    records; проверить необходимость server app encryption по трассе.
+- Реализовать в daemon GXFP session:
+  - загрузка PSK из `/var/db/NativeTouchID/gxfp5130.psk` (32 raw/64 hex, 0600);
+  - `session_open`: chip ID, при `0x2208` — MilanL OTP/config bootstrap (на
+    первом запуске только после подтверждения, что `0x90` не меняет PSK и
+    безопасен; фиксировать точный blob/OTP);
+  - `0xD0` + TLS handshake, FDT mode/status, dark capture, FPN;
+  - `GET_IMAGE` (`0x20`), извлечение image chunk из TLS plaintext, CRC-проверка,
+    decoder, FPN;
+  - диагностический tool/команда для сохранения raw/decoded изображения
+    (PNG/raw) в `--verbose`/`--tool capture`, с явным путём и без секретов.
+- Критерии приёмки:
+  - с валидным PSK TLS handshake проходит, FDT стабильно детектирует
+    down/up, dark capture и обычный capture возвращают корректное изображение
+    `176×54` (проверить визуально и по CRC/размеру);
+  - повторный sleep/wake и close корректно выполняют cleanup (`D2`/power notify)
+    без reset-команд, если они не согласованы;
+  - PSK сенсора не изменён, Windows Hello продолжает работать (проверить при
+    возможности на Windows-разделе);
+  - при несовпадении PSK/ошибке handshake есть понятная диагностика и
+    отсутствует автоматическая перезапись PSK.
+
+### Этап 5 — SIGFM matcher и шаблоны
+
+Цель: enrollment и match-on-host для GXFP5130.
+
+- Принять решение по зависимостям и лицензиям (OpenCV/SIGFM), оформить в
+  `docs` и сборке; при необходимости — отдельная библиотека/собственная
+  реализация.
+- Интегрировать SIGFM в `ntidd` (или отдельный target), реализовать:
+  - конвертацию изображения 12-bit → 8-bit, извлечение и сравнение;
+  - сериализацию/десериализацию шаблона, порог match/score, min_match и
+    ratio/angle/length параметры;
+  - enrollment на 16 образцов (или проверенный порог), progress/feedback
+    callbacks;
+  - хранение в `NTIDTemplateStore` под `driverID = gxfp5130` без пересечения с
+    Milan/533C;
+  - unit-тесты на синтетических/захваченных изображениях, проверка
+    false-accept/false-reject на наборе.
+- Критерии приёмки:
+  - self-enroll и self-match проходят на реальном сенсоре с разумным score;
+  - чужой палец/NULL дают no-match;
+  - шаблон сериализуется/восстанавливается после перезапуска daemon;
+  - существующий 533C matcher не затронут.
+
+### Этап 6 — полная интеграция Touch ID, установщик и проверка системы
+
+Цель: рабочий нативный Touch ID в System Settings, sudo/PAM и `ntidctl`.
+
+- Довести `NTIDBridgeResponder`/lifecycle под GXFP5130:
+  - finger down/up, enroll progress/complete/fail, match/no-match, cancel,
+    sleep/wake, detach/reconnect;
+  - проверить, что responder не делает предположений о Milan API.
+- Адаптировать `Tools/install_daemon.sh`:
+  - обнаружение `gxfp5130` (transport=acpi/non-USB);
+  - проверка `gxfp5130.psk`/`.dpapi` и `psk_sha256=` без утечки PSK;
+  - не запускать провижининг сенсора; сохранить сценарий Windows DPAPI для
+    Windows Hello;
+  - опции установки/удаления и бэкап текущих файлов.
+- Обновить README/доки (поддерживаемые сенсоры, ограничения, пути PSK,
+  диагностика, восстановление).
+- Провести согласованное тестирование на macOS 15.8.3:
+  - `sudo -v`/PAM, System Settings → Touch ID, `ntidctl`;
+  - enroll/match/no-match, sleep/wake, reboot;
+  - проверить отсутствие конфликтов с VoodooGPIO/VoodooI2C и стабильность
+    после 10+ циклов.
+- Критерии приёмки:
+  - enrollment и разблокировка через Touch ID работают в System Settings,
+    sudo/PAM и `ntidctl`;
+  - 533C-путь регрессионно не сломан (сборка/тесты/проверка кода);
+  - документирован план восстановления и отката (kext/daemon/PSK/конфиг).
+
+---
+
+## 11. Источники (локально, в `research/`, не коммитятся)
+
+- `research/gxfp5130-linux/` (commit `2648a85`): kernel transport/GPIO/MMIO,
+  `libfprint/libfprint/drivers/gxfpmoc/` (протокол, session, FDT, TLS, decoder,
+  sensor_cfg, production_cmd), `libfprint/libfprint/sigfm/`,
+  `libfprint/libfprint/drivers/gxfp.c`, `userspace/PSK.md`.
+- `research/gxfpmoc/` (commit `2ca07e9`) — снимок gxfpmoc; сверять с
+  `gxfp5130-linux/libfprint/...` при расхождениях.
+- `research/gxfp_linux_driver/` (commit `14e200a`, deprecated) — ранний драйвер.
+- `research/goodix-fingerprint-spi-linux/` (commit `7b82848`) — GXFP51A0/SPI1,
+  **не смешивать** с GXFP5130.
+- ACPI: временный DSL/AML dump и `iasl`/`acpiexec` из
+  `/Users/line/Documents/Codex/2026-11-22/rfr/work/tools/`.
+- NativeTouchID: `NativeTouchID/kext/*`, `NativeTouchID/common/NativeTouchIDShared.h`,
+  `NativeTouchID/daemon/**`, `Tools/install_daemon.sh`, `Tools/decrypt_psk.bat`,
+  `NativeTouchID.xcodeproj/project.pbxproj`.
