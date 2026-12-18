@@ -1,7 +1,8 @@
-# Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–2
+# Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–3
 
-Статус: **этап 1 и этап 2 завершены; этапы 3–6 не начаты**. Live-проверка этапа 2
-выполнена через временный OpenCore-профиль на флешке (без установки kext в
+Статус: **этапы 1 и 2 завершены; этап 3 реализован, его live-проверка ожидает
+согласования; этапы 4–6 не начаты**. Live-проверка этапа 2 выполнена через
+временный OpenCore-профиль на флешке (без установки kext в
 `/Library/Extensions`); read-only probe, `GetVersion` (`0xA8`) и `QueryMcuState`
 (`0xAF→0xAE`) подтверждены на сенсоре.
 
@@ -764,8 +765,8 @@ FDT (`flow/fdt.c`):
   `install_daemon.sh`); `--probe-only --sensor gxfp5130` печатает
   `GetInfo`-диагностику, версию (`0xA8`) и MCU state (`0xAF→0xAE`) при
   `gpio_ready=1`; `--tool info|version|mcu-state|read-raw` — read-only
-  утилиты. Полный capture/TLS/enroll/match и non-USB daemon watch пока не
-  реализованы (этапы 3–6).
+  утилиты. На момент этапа 2 полный capture/TLS/enroll/match и non-USB
+  daemon watch ещё не были реализованы (non-USB watch добавлен на этапе 3).
 - Временный minimal test kext (`build/gxfp-test`, вне git) линкуется из
   `NativeTouchID_info.o`, `GXFP5130Service.o`, `GXFP5130UserClient.o` и
   stub, подписывается ad-hoc и кладётся только в копию профиля
@@ -816,6 +817,44 @@ FDT (`flow/fdt.c`):
   - `--probe-only` через daemon возвращает версию/MCU state через kext;
   - в логах только метаданные, без PSK;
   - тесты framing/MP проходят в CI/локально.
+
+**Статус реализации этапа 3 (реализовано, live-проверка ожидает согласования):**
+
+- ABI v1 расширен аддитивно: селекторы `SendMp=5`, `ReceiveMp=6`, `ReadRx=7`,
+  `FlushRx=8`, флаг `kNTIDGxfpInfoBridgeReady`, `NTID_GXFP_MP_TX_PAYLOAD_MAX=500`
+  и структуры `NTIDGxfpSendMpIn/ReceiveMpOut/ReadRxIn/ReadRxOut`; селекторы 0–4
+  и ABI v2 не изменены. Все новые методы требуют administrator
+  (`kIOClientPrivilegeAdministrator`).
+- `GXFP5130Service` владеет MMIO/GPIO и кадрированием: `sendMp` собирает MP-кадр
+  и вызывает `espiWrite`; `receiveMp` делает синхронный `espiRead` в буфер
+  `4+0x6C00` с проверкой MP-заголовка/чексуммы; `readRx` отдаёт сохранённый кадр
+  чанками до `0xE00`; `flushRx` сбрасывает только локальное состояние буфера.
+  `start`/`GetInfo` по-прежнему не пишут GPIO.
+- Daemon: `sensors/gxfp5130/gxfp5130_proto.{hpp,cpp}` (Goodix/MP framing,
+  checksum, parser, построение `0x82`/`0xAF`, разбор chip id);
+  `transport/ntid_gxfp_transport.{hpp,cpp}` повторяет синхронную модель
+  kext/`gxfp_xfer` (send → 1 мс → один RX → разбор; при несовпадении/ошибке
+  retry с задержкой 15 мс) и добавляет read-only команды `mp-version` (`0xA8`),
+  `mp-mcu-state` (`0xAF→0xAE`), `reg-read` (`0x82`), `chip-id`, `read-otp`
+  (`0xA6`). Новые команды работают через bridge и без root возвращают
+  требование administrator.
+- Non-USB discovery/watch: в `NTIDSensorDescriptor` добавлено
+  `ioKitServiceName` (`GXFP5130Service` для `gxfp5130`), watcher обобщён на
+  IOKit-сервис; USB-путь `goodix533c` (`27c6:533c`) сохранён.
+- Тесты: `Tests/gxfp5130_proto_tests.cpp` (синтетические векторы framing,
+  checksum, MP parser, chip id, MCU trigger) и `Tools/run_tests.sh`; шаг
+  добавлен в `.github/workflows/main.yml`. Локально тесты проходят, Debug
+  сборка `xcodebuild` успешна.
+- Локальная проверка с загруженным старым test kext этапа 2: `--list-sensors`
+  показывает `goodix533c ... present=0` и `gxfp5130 transport=acpi present=1`;
+  `--probe-only` даёт `gpio_ready=1 bridge_ready=0`; bridge-команда без нового
+  kext корректно сообщает `bridge not supported by loaded NativeTouchID.kext`.
+  Обновлённый minimal test kext собран в `build/gxfp-test` (stub без Lilu,
+  ad-hoc подпись, SHA-256 `a8083fb4692642307c533ef79b7bea1b70f4d2ebbc725a6a5697d48b2479b6c2`).
+- Live-проверка (загрузка нового kext, read-only `0xA8`/`0xAE`/`0x82`/`0xA6`
+  через bridge, проверка прав без root, `kextstat`/очистка) требует отдельного
+  согласования на `sudo`/загрузку; `0x90`/`0x20`/`0xD*` по-прежнему не
+  вызываются.
 
 ### Этап 4 — TLS-PSK, сессия, FDT, захват и декодирование изображения
 
