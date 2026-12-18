@@ -223,6 +223,11 @@ void testCommandHelpers() {
     EXPECT_TRUE(gxfp5130::parseChipId(regData, sizeof(regData), chipId));
     EXPECT_EQ_U32(chipId, 0x2208);
     EXPECT_EQ_U32(chipId, gxfp5130::kExpectedChipIdMilanL);
+    // Live GXFP5130 (0x82 reg 0x0000 len 4) returns a2 04 25 00.
+    const uint8_t liveRegData[4] {0xA2, 0x04, 0x25, 0x00};
+    EXPECT_TRUE(gxfp5130::parseChipId(liveRegData, sizeof(liveRegData), chipId));
+    EXPECT_EQ_U32(chipId, 0x2504);
+    EXPECT_EQ_U32(chipId, gxfp5130::kExpectedChipIdGxfp5130);
     EXPECT_TRUE(!gxfp5130::parseChipId(regData, 3, chipId));
     EXPECT_TRUE(!gxfp5130::parseChipId(nullptr, 4, chipId));
 }

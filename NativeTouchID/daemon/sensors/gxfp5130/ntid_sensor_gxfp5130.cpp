@@ -514,11 +514,13 @@ bool NTIDGxfp5130Sensor::runStandaloneTool(const std::string &tool,
         int rc = transport.readChipId(chipId);
         if (rc != 0)
             return failWith(errorOut, bridgeActionError(rc, "chip-id"));
-        char buf[128];
+        char buf[160];
         snprintf(buf,
                  sizeof(buf),
-                 "via=bridge chip_id=0x%04x expected_milanl=0x%04x match=%u",
+                 "via=bridge chip_id=0x%04x expected_gxfp5130=0x%04x match=%u expected_milanl=0x%04x milanl_match=%u",
                  chipId,
+                 gxfp5130::kExpectedChipIdGxfp5130,
+                 chipId == gxfp5130::kExpectedChipIdGxfp5130 ? 1U : 0U,
                  gxfp5130::kExpectedChipIdMilanL,
                  chipId == gxfp5130::kExpectedChipIdMilanL ? 1U : 0U);
         outputOut = buf;

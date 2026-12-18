@@ -42,6 +42,9 @@ constexpr uint8_t kCmdSleepCleanup = 0xD2U;
 constexpr uint8_t kCmdTlsUnlock = 0xD4U;
 
 constexpr size_t kMcuStateLen = 20U;
+// GXFP5130 (ChicagoHS) reports 0x2504; 0x2208 is the MilanL variant that
+// additionally bootstraps via OTP/0xA6.
+constexpr uint16_t kExpectedChipIdGxfp5130 = 0x2504U;
 constexpr uint16_t kExpectedChipIdMilanL = 0x2208U;
 
 struct MpFrameView {
