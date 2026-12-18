@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../transport/ntid_gxfp_transport.hpp"
+
 static bool failWith(std::string *errorOut, const std::string &message) {
     if (errorOut)
         *errorOut = message;
@@ -35,6 +37,27 @@ static std::string formatIoReturn(IOReturn err) {
     char buf[32];
     snprintf(buf, sizeof(buf), "0x%x", err);
     return buf;
+}
+
+static std::string bridgeActionError(int rc, const char *action) {
+    if (rc == -EPERM)
+        return std::string("GXFP5130 ") + action + " requires administrator privileges";
+    if (rc == -ENODEV)
+        return std::string("GXFP5130 ") + action + " bridge not ready (MMIO/GPIO unavailable)";
+    return std::string("GXFP5130 ") + action + " failed: " + strerror(-rc);
+}
+
+static uint32_t mcuStateFlagsFromRaw(uint8_t rawStateFlags) {
+    uint32_t flags = 0;
+    if (rawStateFlags & 0x01U)
+        flags |= kNTIDGxfpMcuPovValid;
+    if (rawStateFlags & 0x02U)
+        flags |= kNTIDGxfpMcuTlsConnected;
+    if (rawStateFlags & 0x04U)
+        flags |= kNTIDGxfpMcuTlsUsed;
+    if (rawStateFlags & 0x08U)
+        flags |= kNTIDGxfpMcuLocked;
+    return flags;
 }
 
 static std::string openErrorText(IOReturn err) {
@@ -212,10 +235,10 @@ bool NTIDGxfp5130Sensor::probeHardwareSummary(std::string &summaryOut, std::stri
     if (ret != kIOReturnSuccess)
         return failWith(errorOut, "GXFP5130 getInfo failed (" + formatIoReturn(ret) + ")");
 
-    char head[320];
+    char head[384];
     snprintf(head,
              sizeof(head),
-             "abi=%u flags=0x%08x provider=%s hid=%s mailbox=0x%08x/0x%x acpi_path=%u gpio_ready=%u",
+             "abi=%u flags=0x%08x provider=%s hid=%s mailbox=0x%08x/0x%x acpi_path=%u gpio_ready=%u bridge_ready=%u",
              info.abiVersion,
              info.flags,
              info.providerName[0] ? info.providerName : "?",
@@ -223,7 +246,8 @@ bool NTIDGxfp5130Sensor::probeHardwareSummary(std::string &summaryOut, std::stri
              info.mailboxPhysical,
              info.mailboxSize,
              info.acpiPathMode,
-             (info.flags & kNTIDGxfpInfoGpioReady) ? 1U : 0U);
+             (info.flags & kNTIDGxfpInfoGpioReady) ? 1U : 0U,
+             (info.flags & kNTIDGxfpInfoBridgeReady) ? 1U : 0U);
     std::string out = head;
     out += " write_done{";
     out += pinDiagText(info.writeDone);
@@ -383,6 +407,133 @@ bool NTIDGxfp5130Sensor::runStandaloneTool(const std::string &tool,
         char head[96];
         snprintf(head, sizeof(head), "offset=0x%x length=0x%x data=", offset, dataLen);
         outputOut = head + bytesToHex(data.data, dataLen);
+        return true;
+    }
+
+    if (tool == "mp-version") {
+        NTIDGxfpClient client;
+        if (!openClient(client, errorOut))
+            return false;
+        NTIDGxfpTransport transport(client);
+        std::vector<uint8_t> raw;
+        int rc = transport.readFirmwareVersion(raw);
+        if (rc != 0)
+            return failWith(errorOut, bridgeActionError(rc, "mp-version"));
+        if (raw.size() > NTID_GXFP_VERSION_RAW_MAX)
+            return failWith(errorOut, "GXFP5130 mp-version response too large");
+        char ascii[NTID_GXFP_VERSION_ASCII_MAX] {};
+        size_t asciiLen = 0;
+        while (asciiLen + 1U < sizeof(ascii) && asciiLen < raw.size()) {
+            uint8_t ch = raw[asciiLen];
+            if (ch == 0 || ch < 0x20U || ch > 0x7EU)
+                break;
+            ascii[asciiLen] = static_cast<char>(ch);
+            asciiLen++;
+        }
+        char head[160];
+        snprintf(head,
+                 sizeof(head),
+                 "via=bridge firmware=\"%s\" ascii_valid=%u raw_len=%zu raw=",
+                 asciiLen ? ascii : "",
+                 asciiLen ? 1U : 0U,
+                 raw.size());
+        outputOut = head + bytesToHex(raw.data(), raw.size());
+        return true;
+    }
+
+    if (tool == "mp-mcu-state") {
+        NTIDGxfpClient client;
+        if (!openClient(client, errorOut))
+            return false;
+        NTIDGxfpTransport transport(client);
+        std::vector<uint8_t> state;
+        int rc = transport.queryMcuState(state);
+        if (rc != 0)
+            return failWith(errorOut, bridgeActionError(rc, "mp-mcu-state"));
+        uint8_t rawStateFlags = state.size() > 1U ? state[1] : 0U;
+        uint32_t flags = mcuStateFlagsFromRaw(rawStateFlags);
+        std::string reservedHex =
+            state.size() > 2U ? bytesToHex(state.data() + 2, state.size() < NTID_GXFP_MCU_STATE_LEN ? state.size() - 2U
+                                                                                                   : NTID_GXFP_MCU_STATE_LEN - 2U)
+                              : std::string();
+        char head[320];
+        snprintf(head,
+                 sizeof(head),
+                 "via=bridge version=%u state_raw=0x%02x flags=0x%x(%s) payload_len=%zu reserved=%s raw=",
+                 state.empty() ? 0U : state[0],
+                 rawStateFlags,
+                 flags,
+                 mcuFlagsText(flags).c_str(),
+                 state.size(),
+                 reservedHex.c_str());
+        outputOut = head + bytesToHex(state.data(), state.size());
+        return true;
+    }
+
+    if (tool == "reg-read") {
+        uint32_t reg = 0;
+        uint32_t len = 4;
+        if (!arg.empty()) {
+            size_t sep = arg.find_first_of(":,");
+            if (sep == std::string::npos) {
+                if (!parseU32(arg, reg, errorOut))
+                    return false;
+            } else {
+                if (!parseU32(arg.substr(0, sep), reg, errorOut) ||
+                    !parseU32(arg.substr(sep + 1), len, errorOut))
+                    return false;
+            }
+        }
+        if (reg > 0xFFFFU)
+            return failWith(errorOut, "GXFP5130 reg-read register must fit in 16 bits");
+        if (len == 0 || len > 64U)
+            return failWith(errorOut, "GXFP5130 reg-read length must be 1..64 bytes");
+        NTIDGxfpClient client;
+        if (!openClient(client, errorOut))
+            return false;
+        NTIDGxfpTransport transport(client);
+        std::vector<uint8_t> data(len);
+        int rc = transport.readRegister(static_cast<uint16_t>(reg), data.data(), static_cast<uint16_t>(len));
+        if (rc != 0)
+            return failWith(errorOut, bridgeActionError(rc, "reg-read"));
+        char head[96];
+        snprintf(head, sizeof(head), "via=bridge reg=0x%04x len=%u data=", reg, len);
+        outputOut = head + bytesToHex(data.data(), data.size());
+        return true;
+    }
+
+    if (tool == "chip-id") {
+        NTIDGxfpClient client;
+        if (!openClient(client, errorOut))
+            return false;
+        NTIDGxfpTransport transport(client);
+        uint16_t chipId = 0;
+        int rc = transport.readChipId(chipId);
+        if (rc != 0)
+            return failWith(errorOut, bridgeActionError(rc, "chip-id"));
+        char buf[128];
+        snprintf(buf,
+                 sizeof(buf),
+                 "via=bridge chip_id=0x%04x expected_milanl=0x%04x match=%u",
+                 chipId,
+                 gxfp5130::kExpectedChipIdMilanL,
+                 chipId == gxfp5130::kExpectedChipIdMilanL ? 1U : 0U);
+        outputOut = buf;
+        return true;
+    }
+
+    if (tool == "read-otp") {
+        NTIDGxfpClient client;
+        if (!openClient(client, errorOut))
+            return false;
+        NTIDGxfpTransport transport(client);
+        std::vector<uint8_t> otp;
+        int rc = transport.readOtp(otp);
+        if (rc != 0)
+            return failWith(errorOut, bridgeActionError(rc, "read-otp"));
+        char head[96];
+        snprintf(head, sizeof(head), "via=bridge otp_len=%zu raw=", otp.size());
+        outputOut = head + bytesToHex(otp.data(), otp.size());
         return true;
     }
 
