@@ -1,10 +1,11 @@
 # Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–3
 
-Статус: **этапы 1 и 2 завершены; этап 3 реализован, его live-проверка ожидает
-согласования; этапы 4–6 не начаты**. Live-проверка этапа 2 выполнена через
-временный OpenCore-профиль на флешке (без установки kext в
-`/Library/Extensions`); read-only probe, `GetVersion` (`0xA8`) и `QueryMcuState`
-(`0xAF→0xAE`) подтверждены на сенсоре.
+Статус: **этапы 1–3 завершены и live-проверены; этапы 4–6 не начаты**.
+Live-проверки этапов 2 и 3 выполнены через временный OpenCore-профиль на
+флешке (без установки kext в `/Library/Extensions`); read-only probe,
+`GetVersion`/`0xA8`, `QueryMcuState`/`0xAF→0xAE`, `0x82`, chip id и отказ
+bridge-команд без root подтверждены на сенсоре. Временный профиль удалён с
+флешки, `refind.conf` восстановлен из бэкапа.
 
 Цель порта: заставить работать нативный Touch ID (System Settings, sudo/PAM, `ntidctl`)
 с сенсором **Goodix GXFP5130**, подключённым через eSPI-mailbox и GPIO, на macOS 15.8.3
@@ -818,7 +819,7 @@ FDT (`flow/fdt.c`):
   - в логах только метаданные, без PSK;
   - тесты framing/MP проходят в CI/локально.
 
-**Статус реализации этапа 3 (реализовано, live-проверка ожидает согласования):**
+**Статус реализации этапа 3 (реализовано и live-проверено 18.12.2026):**
 
 - ABI v1 расширен аддитивно: селекторы `SendMp=5`, `ReceiveMp=6`, `ReadRx=7`,
   `FlushRx=8`, флаг `kNTIDGxfpInfoBridgeReady`, `NTID_GXFP_MP_TX_PAYLOAD_MAX=500`
@@ -851,10 +852,42 @@ FDT (`flow/fdt.c`):
   kext корректно сообщает `bridge not supported by loaded NativeTouchID.kext`.
   Обновлённый minimal test kext собран в `build/gxfp-test` (stub без Lilu,
   ad-hoc подпись, SHA-256 `a8083fb4692642307c533ef79b7bea1b70f4d2ebbc725a6a5697d48b2479b6c2`).
-- Live-проверка (загрузка нового kext, read-only `0xA8`/`0xAE`/`0x82`/`0xA6`
-  через bridge, проверка прав без root, `kextstat`/очистка) требует отдельного
-  согласования на `sudo`/загрузку; `0x90`/`0x20`/`0xD*` по-прежнему не
-  вызываются.
+- Live-проверка этапа 3 (18.12.2026, временный профиль `EFI/OC-S0IX-NTID`
+  на флешке; оригинальные `EFI/OC` и `OC-S0IX` не менялись):
+  - загруженный kext: `com.lzhoang2801.NativeTouchID (1.0.0)`
+    UUID `9D069943-B8A2-3CDC-8502-7EDA4B7769DA`, binary SHA-256
+    `a8083fb4692642307c533ef79b7bea1b70f4d2ebbc725a6a5697d48b2479b6c2`;
+    `/Library/Extensions/NativeTouchID.kext` отсутствует;
+  - `--list-sensors`: `goodix533c usb=27c6:533c present=0` и
+    `gxfp5130 transport=acpi present=1 ... gpio=ready`;
+  - `--sensor gxfp5130 --probe-only` (без root):
+    `abi=1 flags=0x0000027f ... gpio_ready=1 bridge_ready=1`, плюс
+    `version="GF_GCC_EC_20067"`, `mcu_version=2 state_raw=0x00
+    mcu_payload_len=20 mcu_reserved=3103...0b0c`;
+  - без root `--tool mp-version` и `--tool chip-id` возвращают
+    `requires administrator privileges`;
+  - под administrator через bridge:
+    - `mp-version`: `firmware="GF_GCC_EC_20067" ascii_valid=1 raw_len=16
+      raw=47465f4743435f45435f323030363700`;
+    - `mp-mcu-state`: `version=2 state_raw=0x00 flags=0x0(none)
+      payload_len=20 reserved=310300000100006300000000000000000b0c`;
+    - `reg-read 0:4`: `data=a2042500`;
+    - `chip-id`: `chip_id=0x2504 expected_gxfp5130=0x2504 match=1
+      expected_milanl=0x2208 milanl_match=0` (0x2504 — GXFP5130/ChicagoHS,
+      0x2208 — MilanL);
+    - `read-otp` (`0xA6`): `Operation timed out`; по эталону
+      `session.c` OTP-bootstrap (`0xA6`) выполняется только при
+      `chip_id == 0x2208`, для 0x2504 этот шаг не нужен;
+  - `0x90`/`0x20`/`0xD*` не вызывались, PSK не читался и в логах не
+    появлялся; сенсор и Windows/EFI не изменялись;
+  - временный профиль `EFI/OC-S0IX-NTID` удалён, `refind.conf` восстановлен
+    из `build/flash-backups/20261218-143502/refind.conf` (SHA-256
+    `62e1c65c...`), `OC-S0IX/config.plist` не изменён, флешка размонтирована.
+    Test kext остаётся в памяти до следующей штатной перезагрузки:
+    `kmutil unload -b com.lzhoang2801.NativeTouchID` вернул
+    `kext is in use or retained`; отдельная перезагрузка не требуется, при
+    следующей штатной перезагрузке `default_selection "macOS - normal"`
+    загрузит обычный профиль без `NativeTouchID`.
 
 ### Этап 4 — TLS-PSK, сессия, FDT, захват и декодирование изображения
 
