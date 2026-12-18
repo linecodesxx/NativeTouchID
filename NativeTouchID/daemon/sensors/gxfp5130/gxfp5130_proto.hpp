@@ -40,6 +40,7 @@ constexpr uint8_t kCmdAck = 0xB0U;
 constexpr uint8_t kCmdTlsServerInit = 0xD0U;
 constexpr uint8_t kCmdSleepCleanup = 0xD2U;
 constexpr uint8_t kCmdTlsUnlock = 0xD4U;
+constexpr uint8_t kCmdFdtStatus = 0xDAU;
 
 constexpr size_t kMcuStateLen = 20U;
 // GXFP5130 (ChicagoHS) reports 0x2504; 0x2208 is the MilanL variant that
