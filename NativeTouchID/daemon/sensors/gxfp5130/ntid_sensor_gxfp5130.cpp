@@ -134,7 +134,8 @@ const NTIDSensorDescriptor &NTIDGxfp5130Sensor::staticDescriptor() {
                                              {},
                                              kNTIDSensorCapMatchOnHost | kNTIDSensorCapEncryptedTransport,
                                              16U,
-                                             "GXFP5130-000000000001"};
+                                             "GXFP5130-000000000001",
+                                             NTID_GXFP_SERVICE_NAME};
     return kDesc;
 }
 

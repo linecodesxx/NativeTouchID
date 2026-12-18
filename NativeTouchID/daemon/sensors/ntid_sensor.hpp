@@ -33,6 +33,8 @@ struct NTIDSensorDescriptor {
     uint32_t capabilities {0};
     uint32_t enrollSamples {12};
     const char *serialFallback {"NTID0000000000000001"};
+    // Optional IOService class name for non-USB sensors discovered through IOKit.
+    const char *ioKitServiceName {nullptr};
 };
 
 struct NTIDSensorInitOptions {
