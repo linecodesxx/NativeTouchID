@@ -436,8 +436,8 @@ static void printUsage(const char *prog) {
             "Usage: %s [options]\n"
             "  --sensor auto|<id>              Select sensor driver (default: auto)\n"
             "  --opt <key>=<value>             Pass driver-specific option (repeatable)\n"
-            "  --list-sensors                  List registered drivers and live USB presence\n"
-            "  --probe-only                    Read-only probe of attached biometric sensor\n"
+            "  --list-sensors                  List registered drivers and live sensor presence\n"
+            "  --probe-only                    Read-only probe of attached biometric sensor (use --sensor <id> for ACPI)\n"
             "  --tool <name> [arg]             Run driver-specific standalone utility\n"
             "  --verbose, -v                   Enable diagnostic logging\n",
             prog);
@@ -448,7 +448,7 @@ static std::unique_ptr<INTIDSensorDriver> selectStandaloneSensor(const std::stri
     if (sensorChoice == "auto") {
         auto drv = NTIDSensorRegistry::shared().autoSelect();
         if (!drv && errorOut)
-            *errorOut = "no supported USB biometric sensor detected";
+            *errorOut = "no supported biometric sensor detected";
         return drv;
     }
     auto drv = NTIDSensorRegistry::shared().createByID(sensorChoice);

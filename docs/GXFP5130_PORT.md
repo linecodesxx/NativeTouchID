@@ -719,6 +719,44 @@ FDT (`flow/fdt.c`):
   - отсутствие записи в PSK/config/OTP; система и Windows-раздел не изменены;
   - без GPIO-доступа этап фиксирует результат диагностики и не переходит к этапу 3.
 
+**Статус реализации этапа 2 (без загрузки на живую систему):**
+
+- Добавлен общий ABI `NativeTouchID/common/NativeTouchIDGxfpShared.h`:
+  `GXFP5130Service` / `GXFP5130UserClient` (`NTID_GXFP_USER_CLIENT_TYPE
+  0x47584650`, ABI 1), методы `GetInfo`, `GetVersion`, `QueryMcuState`,
+  `ReadRaw`, `WriteRaw`.
+- `NativeTouchID/kext/GXFP5130Service.{hpp,cpp}`: personality
+  `com.lzhoang2801.NativeTouchID.GXFP5130` с `IOProviderClass=IOService`,
+  `IONameMatch=["GXFP5130"]`; разбор `_CRS` (`Memory32Fixed`, `GpioInt`,
+  два `GpioIo`); map MMIO index 0; ACPI GPIO backend через
+  `\_SB.GHPO/GGIV/GGOV/GPC0/GPC1/SGOV`; TX wrapper/seq16/MMIO qword/GPIO
+  pulse; sync RX chunk `0xE00`; Goodix body/MP framing/checksum; read-only
+  `GetVersion` (`0xA8`) и `QueryMcuState` (`0xAF→0xAE`); строки диагностики
+  пинов в `GetInfo`.
+- `GXFP5130UserClient`: открытие разрешено без root (для
+  `--list-sensors`/`--probe-only`), `ReadRaw`/`WriteRaw` требуют
+  administrator. `ReadRaw` читает mailbox с alignment 8 и лимитом `0xE00`;
+  `WriteRaw` пишет только TX-окно `0..0x200` без pulse `write-done` и без
+  отправки команд сенсору.
+- Безопасность этапа 2: `start`/`GetInfo` не делают GPIO-записей и не
+  отправляют команд; `SGOV` вызывается только в `GetVersion`/`QueryMcuState`
+  через `prepareGpiosForXfer()` после проверки `GHPO==1` для write-done и
+  read-done. Если ACPI-методы/ownership недоступны, `gpioReady=0` и TX
+  отказывает с `kIOReturnNotReady`, без прямых записей в `GPI0`.
+- Daemon: `ntid_gxfp_client.{hpp,cpp}` и
+  `sensors/gxfp5130/ntid_sensor_gxfp5130.{hpp,cpp}`; `--list-sensors`
+  показывает `gxfp5130 transport=acpi present=...` (токен `$3` сохранён для
+  `install_daemon.sh`); `--probe-only --sensor gxfp5130` печатает
+  `GetInfo`-диагностику, версию (`0xA8`) и MCU state (`0xAF→0xAE`) при
+  `gpio_ready=1`; `--tool info|version|mcu-state|read-raw` — read-only
+  утилиты. Полный capture/TLS/enroll/match и non-USB daemon watch пока не
+  реализованы (этапы 3–6).
+- Проверено локально: `xcodebuild` kext и `ntidd` (Debug) проходят;
+  `ntidd --list-sensors` выводит оба драйвера; без загруженного kext
+  `--probe-only --sensor gxfp5130` корректно завершается с ошибкой
+  «kernel service not found». Загрузка kext/daemon на живую систему не
+  выполнялась.
+
 ### Этап 3 — kext↔daemon bridge и Goodix MP
 
 Цель: стабильный обмен MP-кадрами CMD/NOTICE через UserClient.
@@ -819,7 +857,53 @@ FDT (`flow/fdt.c`):
 
 ---
 
-## 11. Источники (локально, в `research/`, не коммитятся)
+## 11. План восстановления перед загрузкой kext/daemon
+
+Перед любым `sudo`, установкой, загрузкой kext/daemon или перезагрузкой
+запросить явное подтверждение и выполнить бэкап/проверку:
+
+1. **Зафиксировать текущее состояние (read-only):**
+   - `kextstat | grep -i 'NativeTouchID\|VoodooGPIO'`;
+   - проверить наличие `/Library/Extensions/NativeTouchID.kext`,
+     `/Library/LaunchDaemons/com.lzhoang2801.ntidd.plist`,
+     `/usr/local/libexec/ntidd`, `/usr/local/bin/ntidctl`,
+     `/var/db/NativeTouchID`;
+   - сохранить вывод `ioreg -l -w0 -p IODeviceTree -n SPBA` (или актуальный
+     `IOACPIPlane`-дамп `SPBA`) и `log show --last 5m` при необходимости.
+   - На момент подготовки этапа 2 перечисленные файлы NativeTouchID в системе
+     отсутствуют; загружен только `org.coolstar.VoodooGPIO`.
+2. **Бэкап на пользовательский диск** (не в EFI и не в `/Library`):
+   создать каталог вида `/Users/line/Desktop/NativeTouchID-backup-<timestamp>/`
+   и скопировать туда существующие kext/daemon/plist/`/var/db/NativeTouchID`
+   (если появятся), а также текущие логи. EFI/OpenCore, NVRAM, Windows-раздел
+   и прошивку сенсора не изменять.
+3. **Загрузка только для теста после согласования:**
+   - не добавлять kext в OpenCore EFI и не трогать `config.plist`;
+   - использовать отдельную сборку из `build/<Config>/NativeTouchID/NativeTouchID.kext`
+     и точечную загрузку через `kmutil load --bundle-path ...` (или
+     `kextutil` по согласованию);
+   - daemon запускать вручную/через временный plist только после проверки
+     `--list-sensors` и `--probe-only --sensor gxfp5130`; `--probe-only`
+     выполнять первым, без установки LaunchDaemon.
+4. **Откат без переустановки системы:**
+   - остановить daemon: `sudo launchctl bootout system/com.lzhoang2801.ntidd`
+     (если временный plist загружен);
+   - выгрузить kext: `sudo kmutil unload -b com.lzhoang2801.NativeTouchID`
+     (или `sudo kextunload <path>` для соответствующей сборки);
+   - при необходимости перезагрузиться с boot-arg `-ntidoff` (Lilu
+     `bootargOff` уже поддерживает его) — добавление boot-arg в OpenCore
+     NVRAM требует отдельного явного подтверждения;
+   - восстановить файлы из бэкапа либо удалить временные тестовые копии;
+   - проверить `kextstat`, отсутствие `GXFP5130Service`/`GXFP5130UserClient`
+     в `ioreg`, работу `VoodooGPIO` и отсутствие изменений в EFI/Windows.
+5. **Критерий безопасности:** если после загрузки `SPBA` не матчится, `_CRS`
+   не разобран или `GHPO(304/301)!=1`, зафиксировать диагностику и не
+   запускать TX/команды; не писать в `GPI0` напрямую и не использовать
+   `SHPO`/`A1`/`E0`/upload PSK без отдельного плана.
+
+---
+
+## 12. Источники (локально, в `research/`, не коммитятся)
 
 - `research/gxfp5130-linux/` (commit `2648a85`): kernel transport/GPIO/MMIO,
   `libfprint/libfprint/drivers/gxfpmoc/` (протокол, session, FDT, TLS, decoder,
