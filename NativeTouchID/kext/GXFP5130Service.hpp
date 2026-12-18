@@ -31,6 +31,10 @@ public:
     IOReturn queryMcuState(NTIDGxfpMcuStateOut *out);
     IOReturn readRaw(const NTIDGxfpRawReadIn *in, NTIDGxfpRawReadOut *out);
     IOReturn writeRaw(const NTIDGxfpRawWriteIn *in);
+    IOReturn sendMp(const NTIDGxfpSendMpIn *in);
+    IOReturn receiveMp(NTIDGxfpReceiveMpOut *out);
+    IOReturn readRx(const NTIDGxfpReadRxIn *in, NTIDGxfpReadRxOut *out);
+    IOReturn flushRx();
 
 private:
     friend class GXFP5130UserClient;
@@ -93,6 +97,8 @@ private:
     uint8_t *goodixBodyBuf {nullptr};
     uint8_t *rxBuf {nullptr};
     uint8_t *rxTmpBuf {nullptr};
+    uint8_t *rxFrameBuf {nullptr};
+    uint32_t rxFrameLength {0};
 
     uint16_t sequence16 {0x8881U};
     uint32_t flags {0};

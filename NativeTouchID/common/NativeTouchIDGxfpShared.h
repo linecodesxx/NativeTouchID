@@ -24,6 +24,10 @@
 #define NTID_GXFP_MCU_STATE_PAYLOAD_MAX 256U
 #define NTID_GXFP_MCU_STATE_LEN 20U
 #define NTID_GXFP_RAW_CHUNK_MAX NTID_GXFP_READ_CHUNK_MAX
+// 4-byte MP header + payload must fit in the 0x200 TX window together with
+// the 8-byte eSPI wrapper and 8-byte frame alignment.
+#define NTID_GXFP_MP_TX_PAYLOAD_MAX 500U
+#define NTID_GXFP_MP_FRAME_MAX (4U + NTID_GXFP_MP_LEN_MAX)
 
 enum NTIDGxfpMethod : uint32_t {
     kNTIDGxfpMethodGetInfo = 0,
@@ -31,6 +35,15 @@ enum NTIDGxfpMethod : uint32_t {
     kNTIDGxfpMethodQueryMcuState = 2,
     kNTIDGxfpMethodReadRaw = 3,
     kNTIDGxfpMethodWriteRaw = 4,
+    // Stage 3 bridge (added to ABI v1 without changing methods 0..4):
+    // SendMp writes one MP frame to the mailbox and pulses write-done;
+    // ReceiveMp performs one synchronous RX read into the kext frame buffer;
+    // ReadRx copies the last received MP frame in <= NTID_GXFP_READ_CHUNK_MAX
+    // chunks; FlushRx discards the buffered frame state.
+    kNTIDGxfpMethodSendMp = 5,
+    kNTIDGxfpMethodReceiveMp = 6,
+    kNTIDGxfpMethodReadRx = 7,
+    kNTIDGxfpMethodFlushRx = 8,
     kNTIDGxfpMethodCount
 };
 
@@ -43,7 +56,8 @@ enum NTIDGxfpInfoFlags : uint32_t {
     kNTIDGxfpInfoGpioReady = 1U << 5,
     kNTIDGxfpInfoPinMapGpcl = 1U << 6,
     kNTIDGxfpInfoWriteDoneOutputLatch = 1U << 7,
-    kNTIDGxfpInfoReadDoneOutputLatch = 1U << 8
+    kNTIDGxfpInfoReadDoneOutputLatch = 1U << 8,
+    kNTIDGxfpInfoBridgeReady = 1U << 9
 };
 
 enum NTIDGxfpAcpiPathMode : uint32_t {
@@ -149,6 +163,32 @@ struct NTIDGxfpRawWriteIn {
     uint32_t offset;
     uint32_t length;
     uint8_t data[NTID_GXFP_TX_BUFFER_SIZE];
+};
+
+struct NTIDGxfpSendMpIn {
+    uint32_t mpType;
+    uint32_t payloadLength;
+    uint32_t reserved;
+    uint8_t payload[NTID_GXFP_MP_TX_PAYLOAD_MAX];
+};
+
+struct NTIDGxfpReceiveMpOut {
+    uint32_t flags;
+    uint32_t mpType;
+    uint32_t mpLength;
+    uint32_t frameLength;
+    uint32_t reserved[4];
+};
+
+struct NTIDGxfpReadRxIn {
+    uint32_t offset;
+    uint32_t length;
+};
+
+struct NTIDGxfpReadRxOut {
+    uint32_t length;
+    uint32_t reserved;
+    uint8_t data[NTID_GXFP_READ_CHUNK_MAX];
 };
 
 #endif

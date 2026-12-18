@@ -77,6 +77,10 @@ IOReturn GXFP5130UserClient::externalMethod(uint32_t selector,
         {sDispatchMethod, 0, 0, 0, sizeof(NTIDGxfpMcuStateOut)},
         {sDispatchMethod, 0, sizeof(NTIDGxfpRawReadIn), 0, sizeof(NTIDGxfpRawReadOut)},
         {sDispatchMethod, 0, sizeof(NTIDGxfpRawWriteIn), 0, 0},
+        {sDispatchMethod, 0, sizeof(NTIDGxfpSendMpIn), 0, 0},
+        {sDispatchMethod, 0, 0, 0, sizeof(NTIDGxfpReceiveMpOut)},
+        {sDispatchMethod, 0, sizeof(NTIDGxfpReadRxIn), 0, sizeof(NTIDGxfpReadRxOut)},
+        {sDispatchMethod, 0, 0, 0, 0},
     };
 
     if (selector >= kNTIDGxfpMethodCount)
@@ -141,6 +145,40 @@ IOReturn GXFP5130UserClient::dispatchMethod(uint32_t selector, IOExternalMethodA
         if (!args->structureInput || args->structureInputSize != sizeof(NTIDGxfpRawWriteIn))
             return kIOReturnBadArgument;
         return owner->writeRaw(static_cast<const NTIDGxfpRawWriteIn *>(args->structureInput));
+    }
+    case kNTIDGxfpMethodSendMp: {
+        if (!isAdmin)
+            return kIOReturnNotPrivileged;
+        if (!args->structureInput || args->structureInputSize != sizeof(NTIDGxfpSendMpIn))
+            return kIOReturnBadArgument;
+        return owner->sendMp(static_cast<const NTIDGxfpSendMpIn *>(args->structureInput));
+    }
+    case kNTIDGxfpMethodReceiveMp: {
+        if (!isAdmin)
+            return kIOReturnNotPrivileged;
+        if (!args->structureOutput || args->structureOutputSize < sizeof(NTIDGxfpReceiveMpOut))
+            return kIOReturnBadArgument;
+        IOReturn ret = owner->receiveMp(static_cast<NTIDGxfpReceiveMpOut *>(args->structureOutput));
+        if (ret == kIOReturnSuccess)
+            args->structureOutputSize = sizeof(NTIDGxfpReceiveMpOut);
+        return ret;
+    }
+    case kNTIDGxfpMethodReadRx: {
+        if (!isAdmin)
+            return kIOReturnNotPrivileged;
+        if (!args->structureInput || args->structureInputSize != sizeof(NTIDGxfpReadRxIn) ||
+            !args->structureOutput || args->structureOutputSize < sizeof(NTIDGxfpReadRxOut))
+            return kIOReturnBadArgument;
+        IOReturn ret = owner->readRx(static_cast<const NTIDGxfpReadRxIn *>(args->structureInput),
+                                     static_cast<NTIDGxfpReadRxOut *>(args->structureOutput));
+        if (ret == kIOReturnSuccess)
+            args->structureOutputSize = sizeof(NTIDGxfpReadRxOut);
+        return ret;
+    }
+    case kNTIDGxfpMethodFlushRx: {
+        if (!isAdmin)
+            return kIOReturnNotPrivileged;
+        return owner->flushRx();
     }
     default:
         return kIOReturnUnsupported;

@@ -199,13 +199,16 @@ bool GXFP5130Service::start(IOService *provider) {
 
     resourcesReleased = false;
     sequence16 = kSeq16Init;
+    rxFrameLength = 0;
     transportLock = IOLockAlloc();
     txWrapperBuf = static_cast<uint8_t *>(IOMallocZero(kTxMax));
     mpFrameBuf = static_cast<uint8_t *>(IOMallocZero(kTxMax));
     goodixBodyBuf = static_cast<uint8_t *>(IOMallocZero(kTxMax));
     rxBuf = static_cast<uint8_t *>(IOMallocZero(kMailboxMinSize));
     rxTmpBuf = static_cast<uint8_t *>(IOMallocZero(kChunkMax));
-    if (!transportLock || !txWrapperBuf || !mpFrameBuf || !goodixBodyBuf || !rxBuf || !rxTmpBuf) {
+    rxFrameBuf = static_cast<uint8_t *>(IOMallocZero(NTID_GXFP_MP_FRAME_MAX));
+    if (!transportLock || !txWrapperBuf || !mpFrameBuf || !goodixBodyBuf || !rxBuf || !rxTmpBuf ||
+        !rxFrameBuf) {
         SYSLOG("gxfp", "failed to allocate transport resources");
         releaseResources();
         IOService::stop(provider);
@@ -228,6 +231,10 @@ bool GXFP5130Service::start(IOService *provider) {
         flags |= kNTIDGxfpInfoMmioMapped;
     probeAcpiGpio();
     probeAcpiMethods();
+    if (gpioReady && (flags & kNTIDGxfpInfoMmioMapped) && rxFrameBuf)
+        flags |= kNTIDGxfpInfoBridgeReady;
+    else
+        flags &= ~kNTIDGxfpInfoBridgeReady;
 
     registerService();
     DBGLOG("gxfp", "GXFP5130Service registered (provider=%s crs=%u mmio=%u gpioReady=%u flags=0x%x)",
@@ -268,6 +275,11 @@ void GXFP5130Service::releaseResources() {
         IOFree(rxTmpBuf, kChunkMax);
         rxTmpBuf = nullptr;
     }
+    if (rxFrameBuf) {
+        IOFree(rxFrameBuf, NTID_GXFP_MP_FRAME_MAX);
+        rxFrameBuf = nullptr;
+    }
+    rxFrameLength = 0;
     if (transportLock) {
         IOLockFree(transportLock);
         transportLock = nullptr;
@@ -1193,4 +1205,110 @@ IOReturn GXFP5130Service::writeRaw(const NTIDGxfpRawWriteIn *in) {
     IOReturn ret = mmioWriteQwords(offset, in->data, length);
     IOLockUnlock(transportLock);
     return ret;
+}
+
+IOReturn GXFP5130Service::sendMp(const NTIDGxfpSendMpIn *in) {
+    if (!in)
+        return kIOReturnBadArgument;
+    if (in->payloadLength > NTID_GXFP_MP_TX_PAYLOAD_MAX || in->mpType > 0xFFU)
+        return kIOReturnBadArgument;
+    if (!transportLock)
+        return kIOReturnNotReady;
+
+    IOLockLock(transportLock);
+    if (!mmioBase || mailboxSize < kMailboxMinSize || !gpioReady || !mpFrameBuf) {
+        IOLockUnlock(transportLock);
+        return kIOReturnNotReady;
+    }
+    uint32_t mpLen = 0;
+    if (!buildMpFrame(static_cast<uint8_t>(in->mpType),
+                      in->payload,
+                      in->payloadLength,
+                      mpFrameBuf,
+                      kTxMax,
+                      &mpLen)) {
+        IOLockUnlock(transportLock);
+        return kIOReturnBadArgument;
+    }
+    IOReturn ret = prepareGpiosForXfer();
+    if (ret == kIOReturnSuccess)
+        ret = espiWrite(mpFrameBuf, mpLen);
+    IOLockUnlock(transportLock);
+    return ret;
+}
+
+IOReturn GXFP5130Service::receiveMp(NTIDGxfpReceiveMpOut *out) {
+    if (!out)
+        return kIOReturnBadArgument;
+    memset(out, 0, sizeof(*out));
+    if (!transportLock || !rxFrameBuf)
+        return kIOReturnNotReady;
+
+    IOLockLock(transportLock);
+    if (!mmioBase || mailboxSize < kMailboxMinSize || !gpioReady) {
+        IOLockUnlock(transportLock);
+        return kIOReturnNotReady;
+    }
+    uint32_t frameLen = 0;
+    IOReturn ret = espiRead(rxFrameBuf, NTID_GXFP_MP_FRAME_MAX, &frameLen);
+    if (ret == kIOReturnSuccess) {
+        if (frameLen < 4U) {
+            ret = kIOReturnBadMessageID;
+        } else {
+            uint8_t flagsByte = rxFrameBuf[0];
+            uint8_t type = static_cast<uint8_t>(flagsByte >> 4);
+            uint16_t mpLen = readLe16(rxFrameBuf + 1);
+            uint8_t expectedCk = static_cast<uint8_t>(flagsByte + rxFrameBuf[1] + rxFrameBuf[2]);
+            bool headOk = (type == kMpTypeA || type == kMpTypeB || type == kMpTypeC) &&
+                          static_cast<uint32_t>(mpLen) < kMpLenMax && rxFrameBuf[3] == expectedCk &&
+                          (4U + static_cast<uint32_t>(mpLen)) == frameLen;
+            if (!headOk) {
+                ret = kIOReturnBadMessageID;
+            } else {
+                rxFrameLength = frameLen;
+                out->flags = flagsByte;
+                out->mpType = type;
+                out->mpLength = mpLen;
+                out->frameLength = frameLen;
+            }
+        }
+        if (ret != kIOReturnSuccess)
+            rxFrameLength = 0;
+    } else {
+        rxFrameLength = 0;
+    }
+    IOLockUnlock(transportLock);
+    return ret;
+}
+
+IOReturn GXFP5130Service::readRx(const NTIDGxfpReadRxIn *in, NTIDGxfpReadRxOut *out) {
+    if (!in || !out)
+        return kIOReturnBadArgument;
+    memset(out, 0, sizeof(*out));
+    if (!transportLock || !rxFrameBuf)
+        return kIOReturnNotReady;
+    uint32_t offset = in->offset;
+    uint32_t length = in->length;
+    if (length == 0 || length > NTID_GXFP_READ_CHUNK_MAX)
+        return kIOReturnBadArgument;
+
+    IOLockLock(transportLock);
+    if (rxFrameLength == 0 || offset > rxFrameLength || length > rxFrameLength - offset) {
+        IOLockUnlock(transportLock);
+        return kIOReturnBadArgument;
+    }
+    memcpy(out->data, rxFrameBuf + offset, length);
+    out->length = length;
+    IOLockUnlock(transportLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn GXFP5130Service::flushRx() {
+    if (!transportLock || !rxFrameBuf)
+        return kIOReturnNotReady;
+    IOLockLock(transportLock);
+    memset(rxFrameBuf, 0, NTID_GXFP_MP_FRAME_MAX);
+    rxFrameLength = 0;
+    IOLockUnlock(transportLock);
+    return kIOReturnSuccess;
 }

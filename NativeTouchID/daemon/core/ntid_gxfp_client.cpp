@@ -110,3 +110,55 @@ IOReturn NTIDGxfpClient::writeRaw(const NTIDGxfpRawWriteIn &in) {
         return kIOReturnNotOpen;
     return IOConnectCallStructMethod(connect_, kNTIDGxfpMethodWriteRaw, &in, sizeof(in), nullptr, nullptr);
 }
+
+IOReturn NTIDGxfpClient::sendMp(uint32_t mpType, const uint8_t *payload, uint32_t payloadLength) {
+    if (connect_ == IO_OBJECT_NULL)
+        return kIOReturnNotOpen;
+    if (payloadLength > NTID_GXFP_MP_TX_PAYLOAD_MAX || (payloadLength != 0 && !payload))
+        return kIOReturnBadArgument;
+    NTIDGxfpSendMpIn in {};
+    in.mpType = mpType;
+    in.payloadLength = payloadLength;
+    if (payloadLength != 0)
+        memcpy(in.payload, payload, payloadLength);
+    return IOConnectCallStructMethod(connect_, kNTIDGxfpMethodSendMp, &in, sizeof(in), nullptr, nullptr);
+}
+
+IOReturn NTIDGxfpClient::receiveMp(NTIDGxfpReceiveMpOut &out) {
+    if (connect_ == IO_OBJECT_NULL)
+        return kIOReturnNotOpen;
+    memset(&out, 0, sizeof(out));
+    size_t outSize = sizeof(out);
+    kern_return_t kr =
+        IOConnectCallStructMethod(connect_, kNTIDGxfpMethodReceiveMp, nullptr, 0, &out, &outSize);
+    if (kr != KERN_SUCCESS)
+        return kr;
+    if (outSize != sizeof(out))
+        return kIOReturnUnsupported;
+    return kIOReturnSuccess;
+}
+
+IOReturn NTIDGxfpClient::readRx(uint32_t offset, uint32_t length, NTIDGxfpReadRxOut &out) {
+    if (connect_ == IO_OBJECT_NULL)
+        return kIOReturnNotOpen;
+    if (length == 0 || length > NTID_GXFP_READ_CHUNK_MAX)
+        return kIOReturnBadArgument;
+    NTIDGxfpReadRxIn in {};
+    in.offset = offset;
+    in.length = length;
+    memset(&out, 0, sizeof(out));
+    size_t outSize = sizeof(out);
+    kern_return_t kr =
+        IOConnectCallStructMethod(connect_, kNTIDGxfpMethodReadRx, &in, sizeof(in), &out, &outSize);
+    if (kr != KERN_SUCCESS)
+        return kr;
+    if (outSize != sizeof(out))
+        return kIOReturnUnsupported;
+    return kIOReturnSuccess;
+}
+
+IOReturn NTIDGxfpClient::flushRx() {
+    if (connect_ == IO_OBJECT_NULL)
+        return kIOReturnNotOpen;
+    return IOConnectCallStructMethod(connect_, kNTIDGxfpMethodFlushRx, nullptr, 0, nullptr, nullptr);
+}

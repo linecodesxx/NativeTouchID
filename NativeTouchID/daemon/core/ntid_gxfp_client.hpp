@@ -30,6 +30,10 @@ public:
     IOReturn queryMcuState(NTIDGxfpMcuStateOut &out);
     IOReturn readRaw(uint32_t offset, uint32_t length, NTIDGxfpRawReadOut &out);
     IOReturn writeRaw(const NTIDGxfpRawWriteIn &in);
+    IOReturn sendMp(uint32_t mpType, const uint8_t *payload, uint32_t payloadLength);
+    IOReturn receiveMp(NTIDGxfpReceiveMpOut &out);
+    IOReturn readRx(uint32_t offset, uint32_t length, NTIDGxfpReadRxOut &out);
+    IOReturn flushRx();
 
 private:
     io_connect_t connect_ {IO_OBJECT_NULL};
