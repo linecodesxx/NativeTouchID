@@ -224,9 +224,78 @@ sync-этапа IRQ pin 75 можно не использовать (см. ра�
 повторить для получения индексов GPIO и IRQ, но не заменяет отсутствующий драйвер
 контроллера.
 
-Живой ACPI dump независимо не снимался; не подтверждено, что live-пространство
-байт-в-байт совпадает с проанализированными dump'ами, хотя `_CRS` `SPBA` в обоих
-известных dump идентичен.
+### 2.4 Подтверждено по live ACPI архивам (`hackintosh-acpi.tar.gz` / `hackintosh-acpi-dsl.tar.gz`)
+
+Архивы живой ACPI-таблицы распакованы вне репозитория (read-only исходные данные):
+
+- `aml/DSDT` имеет sha256
+  `d5169109bc305e829bd8760f09529089dd55f831665c2c682502ca4057c68d10`
+  и **байт-в-байт совпадает** с ранним временным dump `DSDT.aml`. Отличие от
+  `model/DSDT.aml` (`ed8dbd6a…`) по-прежнему только в `_PS3`/`XPS3` + checksum.
+- В `SSDT1`–`SSDT18` нет дополнительных описаний `SPBA`, `GXFP5130`, `HW_FP`
+  (все SSDT — OEM ID `HUAWEI`, таблицы платформы Intel: DptfTabl, Pmax_Dev,
+  CpuSsdt, SaSsdt, IgfxSsdt, TcssSsdt, MlgTable, Tpm2Tabl, WmiTable, UsbCTabl,
+  PtidDevc, TbtTypeC, RPL-P, xh_adlLP, SocGpe, SocCmn, PcdTabl). `SSDT12`/`SSDT13`
+  лишь вызывают `\_SB.SHPO`/`SGOV` для других пинов (WAKG/EDMX), т.е. методы
+  `\_SB.*` — общий GPIO-хелпер платформы.
+- `SPBA` в живом DSDT:
+  - `_HID = _CID = "GXFP5130"`, `_UID = 1`;
+  - `_STA` возвращает `0x0F` только если `HFTE && HWEP`, иначе `0`;
+  - `_INI` безусловно вызывает `SHPO(0x0902000B, 1)`, `SHPO(0x090C0010, 1)`,
+    `SHPO(0x090C000D, 1)` (переводит pin 75/304/301 в host ownership), затем при
+    `HWEP == 0x02` подменяет `_HID`/`_CID` на `"SIL6250"`;
+  - `_CRS` содержит 4 ресурса: `Memory32Fixed(0xFE800000, 0x1000)`, `GpioInt`
+    pin `GNUM(0x0902000B)` = 75 и два `GpioIo` pin `GNUM(0x090C0010)` = 304 и
+    `GNUM(0x090C000D)` = 301; offsets полей `GPIN/SPIN/CPIN` — `0x23`/`0x46`/`0x69`,
+    значения подставляются через `GNUM`.
+- `GPI0` в живом DSDT:
+  - `_HID` = `"INTC1055"` (или `"PNP0C02"` при `GPHD == 1`), `_STA` = `0x0F`
+    (или `0x08` при `GPHD == 1`);
+  - `_CRS`: Interrupt `0x0E` (`Level, ActiveLow, Shared`) + 4 окна `Memory32Fixed`
+    по `0x10000`: `SBRG + 0x6E0000`, `SBRG + 0x6D0000`, `SBRG + 0x6A0000`,
+    `SBRG + 0x690000`. По live ioreg окна равны `0xFD6E0000`, `0xFD6D0000`,
+    `0xFD6A0000`, `0xFD690000`, т.е. `SBRG = 0xFD000000`.
+- В `\_SB` живого DSDT есть общий GPIO-хелпер `GPCL` + методы:
+  - `GPCL` — `Package(0x12)` из 18 групп по 9 полей: `[0]` offset от `SBRG`,
+    `[1]` число пинов, `[2]` `PADCFG` base, `[3]` `HOSTSW_OWN`, `[4]` `PAD_OWN`,
+    `[5]` `GPI_IE`, `[6]`/`[7]` lock/status, `[8]` `GNUM` base;
+  - `GGRP(arg) = (arg & 0x00FF0000) >> 16`, `GNMB(arg) = arg & 0xFFFF`,
+    `GADR(group, field) = GINF(group, field) + SBRG`; группа 12 (pin 301/304):
+    `SBRG + 0x6A0000`, `npins = 0x19`, `PADCFG base = 0x880`,
+    `HOSTSW_OWN = 0xB4`, `PAD_OWN = 0x2C`, `GPI_IE = 0x144`, lock/status = `0x88/0x8C`,
+    `GNUM base = 0x120`; pin 301 = `0x12D`, pin 304 = `0x130`;
+  - группа 2 (pin 75): `SBRG + 0x6E0000`, `npins = 0x19`, `PADCFG base = 0x9A0`,
+    `HOSTSW_OWN = 0xB8`, `PAD_OWN = 0x38`, `GPI_IE = 0x148`, lock/status = `0x90/0x94`,
+    `GNUM base = 0x40`; pin 75 = `0x4B`;
+  - `SHPO(pin, value)`/`GHPO(pin)` работают с `HOSTSW_OWN` (`GADR(group,3) +
+    (pin>>5)*4`, бит `pin & 0x1F`): `SHPO` пишет 1 для host ownership; по Linux
+    `intel_pad_acpi_mode` bit=0 = ACPI ownership, bit=1 = host;
+  - `GGOV` читает bit0 `PADCFG0` (`GPIOTXSTATE`), `GGIV` — bit1 (`GPIORXSTATE`),
+    `SGOV` пишет bit0 `PADCFG0`; все три адресуют `PADCFG0` по
+    `GADR(group,2) + pin*0x10`. Рядом есть `SGII` (bit23 `PADCFG0`), `SGRA`
+    (bit20 `PADCFG0`), `SGWP` (bits 10..13 `PADCFG1` = `PADCFG0+4`), `GPC0/SPC0`
+    (полный `PADCFG0`), `GPC1/SPC1` (`PADCFG1`), но их точная семантика (direction/
+    pad mode/lock) по DSDT без документации Tiger Lake LP не подтверждена;
+  - эти методы объявлены в scope `\_SB`, а не в `GPI0`; вызов из kext через
+    `IOACPIPlatformDevice::evaluateObject("\\_SB.SGOV", ...)` / `GGIV` / `SHPO`
+    технически возможен по объявлению API, но **на живой системе не проверялся**.
+- Live ioreg подтверждает: `SPBA` — `IOACPIPlatformDevice`, `_STA=15`, `_UID="1"`,
+  `name="GXFP5130"`, `compatible="GXFP5130"`, `IODeviceMemory=0xFE800000 len 4096`;
+  `GPI0` — `IOACPIPlatformDevice`, `_STA=15`, `name="INTC1055"`, 4 MMIO-окна
+  64 KiB, `IOInterruptSpecifiers=(<0e00000007000000>)`. GPIO-ресурсы `SPBA._CRS` в
+  ioreg свойствами не публикуются — их нужно извлекать вызовом `_CRS`.
+
+Границы применимости этих выводов:
+
+- `_INI` уже выполняет `SHPO(..., 1)` на boot; наша реализация не должна повторно
+  менять ownership без необходимости, но может read-only проверить `GHPO`.
+- `SGOV` меняет только output latch (`GPIOTXSTATE`), но не настраивает direction/
+  pad mode. До подтверждения полной последовательности настройки (например,
+  `PADCFG0` direction + `GPIOTXSTATE` через `SPC0`/`SGOV` или безопасный тест
+  через ACPI) нельзя считать GPIO backend готовым к реальному обмену.
+- `VoodooGPIO` на живой системе не создал экземпляр для `INTC1055`; причина не
+  установлена. Наша реализация не должна зависеть от него как от обязательного
+  компонента.
 
 ---
 
@@ -600,8 +669,8 @@ FDT (`flow/fdt.c`):
 
 | Область | Статус / риск | Что нужно проверить |
 |---|---|---|
-| GPIO доступ | **Блокер**: `VoodooGPIO` не привязан к `INTC1055`, способ управления pin 75/304/301 не подтверждён | read-only диагностика matching `VoodooGPIO`, `_CRS`; поиск документации/исходников; не писать в `GPI0` вслепую |
-| Live ACPI | Dumps не live; различия двух dump'ов: `_PS3`/`XPS3` + checksum; `SPBA._CRS` идентичен | снять read-only ACPI dump на живой системе либо проверить свойства через ioreg/ACPI kext |
+| GPIO доступ | **Блокер**: `VoodooGPIO` не привязан к `INTC1055`; `\_SB.SGOV/GGIV/SHPO` разобраны, но вызов из kext и настройка direction/pad mode не подтверждены | read-only диагностика matching `VoodooGPIO`, `_CRS`; проверить вызов ACPI-методов и `PADCFG0` RMW с проверкой ownership; не писать в `GPI0` вслепую |
+| Live ACPI | Подтверждено: live `DSDT` = `d5169109…` (совпадает с ранним dump), `SPBA`/`GPI0`/`GPCL`/`SHPO`/`SGOV`/`GGIV` разобраны; SSDT дополнительных описаний сенсора не содержат | проверить на живой системе реальные значения `_INI`/`GHPO`/`GGIV`; проверить активные OpenCore ACPI-патчи |
 | IRQ pin 75 | Для sync RX не обязателен; IRQ-путь сложнее в kext | сначала sync bring-up; IRQ — после стабильного обмена |
 | Тайминги | Linux-тайминги (4000/15000/200000 µs) и busy-wait | измерить на устройстве, не блокировать kext надолго |
 | PSK | `Goodix_Cache.bin` — DPAPI, расшифровка только на Windows; актуальность cache неизвестна | получить `.psk` на Windows-разделе с профилем, проверить TLS handshake; не перезаписывать PSK сенсора |
