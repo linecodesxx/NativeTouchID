@@ -44,6 +44,8 @@ static std::string bridgeActionError(int rc, const char *action) {
         return std::string("GXFP5130 ") + action + " requires administrator privileges";
     if (rc == -ENODEV)
         return std::string("GXFP5130 ") + action + " bridge not ready (MMIO/GPIO unavailable)";
+    if (rc == -ENOTSUP)
+        return std::string("GXFP5130 ") + action + " bridge not supported by loaded NativeTouchID.kext";
     return std::string("GXFP5130 ") + action + " failed: " + strerror(-rc);
 }
 

@@ -19,13 +19,8 @@
 namespace {
 
 constexpr uint32_t kXferWaitUs = 1000U;
-constexpr uint32_t kPollIntervalUs = 2000U;
-
-uint64_t monotonicMs() {
-    struct timespec ts {};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
-}
+constexpr uint32_t kDefaultTries = 8U;
+constexpr uint32_t kDefaultRetryDelayUs = 15000U;
 
 int errnoFromIoReturn(IOReturn ret) {
     if (ret == kIOReturnSuccess)
@@ -43,11 +38,13 @@ int errnoFromIoReturn(IOReturn ret) {
         return -EBADMSG;
     if (ret == kIOReturnTimeout)
         return -ETIMEDOUT;
+    if (ret == kIOReturnUnsupported)
+        return -ENOTSUP;
     return -EIO;
 }
 
-bool isNoResponseError(IOReturn ret) {
-    return ret == kIOReturnBadMessageID || ret == kIOReturnMessageTooLarge || ret == kIOReturnTimeout;
+bool isRetryableXferError(int rc) {
+    return rc == -EBADMSG || rc == -EMSGSIZE;
 }
 
 } // namespace
@@ -55,93 +52,44 @@ bool isNoResponseError(IOReturn ret) {
 int NTIDGxfpTransport::sendMp(uint8_t type, const uint8_t *payload, size_t payloadLength) {
     if (payloadLength > NTID_GXFP_MP_TX_PAYLOAD_MAX || (payloadLength != 0 && !payload))
         return -EMSGSIZE;
-    IOReturn ret = client_.sendMp(type, payload, static_cast<uint32_t>(payloadLength));
-    return errnoFromIoReturn(ret);
+    return errnoFromIoReturn(client_.sendMp(type, payload, static_cast<uint32_t>(payloadLength)));
 }
 
-int NTIDGxfpTransport::receiveFrame(std::vector<uint8_t> &frameOut, uint32_t timeoutMs) {
-    uint64_t deadline = monotonicMs() + timeoutMs;
-    for (;;) {
-        NTIDGxfpReceiveMpOut meta {};
-        IOReturn ret = client_.receiveMp(meta);
-        if (ret == kIOReturnSuccess) {
-            if (meta.frameLength < gxfp5130::kMpHeaderLen || meta.frameLength > NTID_GXFP_MP_FRAME_MAX ||
-                meta.mpLength + gxfp5130::kMpHeaderLen != meta.frameLength)
-                return -EBADMSG;
-            std::vector<uint8_t> frame(meta.frameLength);
-            uint32_t off = 0;
-            while (off < meta.frameLength) {
-                uint32_t want = meta.frameLength - off;
-                if (want > NTID_GXFP_READ_CHUNK_MAX)
-                    want = NTID_GXFP_READ_CHUNK_MAX;
-                NTIDGxfpReadRxOut chunk {};
-                IOReturn readRet = client_.readRx(off, want, chunk);
-                if (readRet != kIOReturnSuccess)
-                    return errnoFromIoReturn(readRet);
-                if (chunk.length != want)
-                    return -EBADMSG;
-                memcpy(frame.data() + off, chunk.data, want);
-                off += want;
-            }
-            frameOut = std::move(frame);
-            return 0;
-        }
-        if (!isNoResponseError(ret))
-            return errnoFromIoReturn(ret);
+int NTIDGxfpTransport::receiveFrame(std::vector<uint8_t> &frameOut) {
+    frameOut.clear();
+    NTIDGxfpReceiveMpOut meta {};
+    IOReturn ret = client_.receiveMp(meta);
+    if (ret != kIOReturnSuccess)
+        return errnoFromIoReturn(ret);
 
-        uint64_t now = monotonicMs();
-        if (now >= deadline)
-            return -ETIMEDOUT;
-        uint64_t remainUs = (deadline - now) * 1000ULL;
-        useconds_t sleepUs = static_cast<useconds_t>(remainUs < kPollIntervalUs ? remainUs : kPollIntervalUs);
-        if (sleepUs != 0)
-            usleep(sleepUs);
+    if (meta.mpType != gxfp5130::kMpTypeCmd && meta.mpType != gxfp5130::kMpTypeTls &&
+        meta.mpType != gxfp5130::kMpTypeNotice)
+        return -EBADMSG;
+    if (meta.frameLength < gxfp5130::kMpHeaderLen || meta.frameLength > NTID_GXFP_MP_FRAME_MAX ||
+        static_cast<uint64_t>(meta.mpLength) + gxfp5130::kMpHeaderLen != meta.frameLength)
+        return -EBADMSG;
+
+    std::vector<uint8_t> frame(meta.frameLength);
+    uint32_t off = 0;
+    while (off < meta.frameLength) {
+        uint32_t want = meta.frameLength - off;
+        if (want > NTID_GXFP_READ_CHUNK_MAX)
+            want = NTID_GXFP_READ_CHUNK_MAX;
+        NTIDGxfpReadRxOut chunk {};
+        IOReturn readRet = client_.readRx(off, want, chunk);
+        if (readRet != kIOReturnSuccess)
+            return errnoFromIoReturn(readRet);
+        if (chunk.length != want)
+            return -EBADMSG;
+        memcpy(frame.data() + off, chunk.data, want);
+        off += want;
     }
+    frameOut = std::move(frame);
+    return 0;
 }
 
 int NTIDGxfpTransport::flushRxq() {
     return errnoFromIoReturn(client_.flushRx());
-}
-
-int NTIDGxfpTransport::waitSelected(uint8_t expectCmd,
-                                    uint32_t timeoutMs,
-                                    const Selector &selector,
-                                    std::vector<uint8_t> &responseBodyOut) {
-    uint64_t deadline = monotonicMs() + timeoutMs;
-    for (;;) {
-        uint64_t now = monotonicMs();
-        uint32_t remain = now < deadline ? static_cast<uint32_t>(deadline - now) : 0U;
-        std::vector<uint8_t> frame;
-        int rc = receiveFrame(frame, remain);
-        if (rc != 0)
-            return rc;
-
-        gxfp5130::MpFrameView mp {};
-        if (!gxfp5130::parseMpFrame(frame.data(), frame.size(), mp)) {
-            if (monotonicMs() >= deadline)
-                return -ETIMEDOUT;
-            continue;
-        }
-        if (mp.type != gxfp5130::kMpTypeCmd) {
-            if (monotonicMs() >= deadline)
-                return -ETIMEDOUT;
-            continue;
-        }
-        gxfp5130::GoodixFrameView goodix {};
-        if (!gxfp5130::parseGoodixFrame(mp.payload, mp.payloadLength, goodix) || !goodix.checksumOk ||
-            goodix.cmd != expectCmd) {
-            if (monotonicMs() >= deadline)
-                return -ETIMEDOUT;
-            continue;
-        }
-        if (selector && !selector(goodix)) {
-            if (monotonicMs() >= deadline)
-                return -ETIMEDOUT;
-            continue;
-        }
-        responseBodyOut.assign(mp.payload, mp.payload + mp.payloadLength);
-        return 0;
-    }
 }
 
 int NTIDGxfpTransport::requestSelected(uint8_t reqCmd,
@@ -150,23 +98,41 @@ int NTIDGxfpTransport::requestSelected(uint8_t reqCmd,
                                        size_t payloadLength,
                                        std::vector<uint8_t> &responseBodyOut,
                                        uint32_t tries,
-                                       uint32_t timeoutMs,
+                                       uint32_t retryDelayUs,
                                        const Selector &selector) {
+    responseBodyOut.clear();
     std::vector<uint8_t> goodixBody;
     if (!gxfp5130::buildGoodixFrame(reqCmd, payload, payloadLength, goodixBody))
         return -EMSGSIZE;
 
-    uint32_t attempts = tries ? tries : 1U;
+    const uint32_t attempts = tries ? tries : 1U;
     for (uint32_t attempt = 0; attempt < attempts; attempt++) {
         int rc = sendMp(gxfp5130::kMpTypeCmd, goodixBody.data(), goodixBody.size());
         if (rc != 0)
             return rc;
-        // Matches the synchronous Linux xfer wait (gxfp_espi_xfer: 1000 us).
+        // Same 1 ms settle window as Linux gxfp_espi_xfer and the kext cmdXfer.
         usleep(kXferWaitUs);
-        rc = waitSelected(expectCmd, timeoutMs, selector, responseBodyOut);
-        if (rc == -ETIMEDOUT)
-            continue;
-        return rc;
+
+        std::vector<uint8_t> frame;
+        rc = receiveFrame(frame);
+        if (rc == 0) {
+            gxfp5130::MpFrameView mp {};
+            if (gxfp5130::parseMpFrame(frame.data(), frame.size(), mp) &&
+                mp.type == gxfp5130::kMpTypeCmd) {
+                gxfp5130::GoodixFrameView goodix {};
+                if (gxfp5130::parseGoodixFrame(mp.payload, mp.payloadLength, goodix) &&
+                    goodix.checksumOk && goodix.cmd == expectCmd &&
+                    (!selector || selector(goodix))) {
+                    responseBodyOut.assign(mp.payload, mp.payload + mp.payloadLength);
+                    return 0;
+                }
+            }
+        } else if (!isRetryableXferError(rc)) {
+            return rc;
+        }
+
+        if (attempt + 1U < attempts && retryDelayUs != 0)
+            usleep(retryDelayUs);
     }
     return -ETIMEDOUT;
 }
@@ -179,8 +145,8 @@ int NTIDGxfpTransport::readFirmwareVersion(std::vector<uint8_t> &rawOut) {
                              reqPayload,
                              sizeof(reqPayload),
                              body,
-                             3,
-                             500);
+                             kDefaultTries,
+                             kDefaultRetryDelayUs);
     if (rc != 0)
         return rc;
     gxfp5130::GoodixFrameView frame {};
@@ -201,7 +167,9 @@ int NTIDGxfpTransport::queryMcuState(std::vector<uint8_t> &statePayloadOut) {
     struct timespec ts {};
     clock_gettime(CLOCK_REALTIME, &ts);
     uint8_t trigger[5] {};
-    gxfp5130::buildMcuStateTrigger(static_cast<uint64_t>(ts.tv_sec), static_cast<uint64_t>(ts.tv_nsec), trigger);
+    gxfp5130::buildMcuStateTrigger(static_cast<uint64_t>(ts.tv_sec),
+                                   static_cast<uint64_t>(ts.tv_nsec),
+                                   trigger);
 
     std::vector<uint8_t> body;
     rc = requestSelected(gxfp5130::kCmdMcuStateTrigger,
@@ -209,8 +177,8 @@ int NTIDGxfpTransport::queryMcuState(std::vector<uint8_t> &statePayloadOut) {
                          trigger,
                          sizeof(trigger),
                          body,
-                         1,
-                         500);
+                         kDefaultTries,
+                         kDefaultRetryDelayUs);
     if (rc != 0)
         return rc;
     gxfp5130::GoodixFrameView frame {};
@@ -233,8 +201,8 @@ int NTIDGxfpTransport::readRegister(uint16_t reg, uint8_t *out, uint16_t length)
                              reqPayload,
                              sizeof(reqPayload),
                              body,
-                             3,
-                             500);
+                             kDefaultTries,
+                             kDefaultRetryDelayUs);
     if (rc != 0)
         return rc;
     gxfp5130::GoodixFrameView frame {};
@@ -264,8 +232,8 @@ int NTIDGxfpTransport::readOtp(std::vector<uint8_t> &otpOut) {
                              reqPayload,
                              sizeof(reqPayload),
                              body,
-                             8,
-                             500);
+                             kDefaultTries,
+                             kDefaultRetryDelayUs);
     if (rc != 0)
         return rc;
     gxfp5130::GoodixFrameView frame {};
