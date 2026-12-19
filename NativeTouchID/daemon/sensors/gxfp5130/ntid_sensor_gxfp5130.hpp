@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../core/ntid_gxfp_client.hpp"
+#include "../../matcher/gxfp5130/gxfp5130_matcher.hpp"
 #include "../ntid_sensor.hpp"
 
 namespace gxfp5130 {
@@ -78,6 +79,19 @@ private:
         std::string message;
     };
 
+    enum class CaptureMode {
+        Idle = 0,
+        Enroll,
+        Match,
+        PresenceDetect,
+    };
+
+    struct GallerySlot {
+        uint32_t uid {0};
+        uint8_t uuid[16] {};
+        gxfp5130::SigfmTemplateData tmpl;
+    };
+
     void workerLoop();
     void finishCaptureRequest(const std::shared_ptr<CaptureRequest> &request, bool ok, const std::string &message);
     void clearActiveRequest(const std::shared_ptr<CaptureRequest> &request);
@@ -87,6 +101,13 @@ private:
                                  const std::string &pskPath,
                                  std::string &outputOut,
                                  std::string *errorOut) const;
+    bool armCaptureMode(CaptureMode mode,
+                        uint64_t opId,
+                        const std::vector<GallerySlot> *gallery,
+                        bool allowAdaptiveUpdate,
+                        std::string *errorOut);
+    void processOperationImage(CaptureMode mode, uint64_t opId, const gxfp5130::DecodedImage &image);
+    void resetOperationStateLocked();
 
     NTIDSensorInitOptions options_ {};
     NTIDSensorCallbacks callbacks_ {};
@@ -114,6 +135,19 @@ private:
     std::string lastError_;
     std::shared_ptr<CaptureRequest> pendingRequest_;
     std::shared_ptr<CaptureRequest> activeRequest_;
+
+    gxfp5130::SigfmMatcher matcher_;
+    uint64_t activeOpId_ {0};
+    CaptureMode requestedMode_ {CaptureMode::Idle};
+    std::vector<GallerySlot> activeGallery_;
+    bool allowAdaptiveUpdate_ {false};
+
+    // Worker-thread-only operation state (reset when opId changes/completes).
+    uint64_t workerEnrollOpId_ {0};
+    gxfp5130::SigfmTemplateData pendingEnrollTemplate_;
+    uint64_t workerMatchOpId_ {0};
+    std::vector<GallerySlot> workerGallery_;
+    bool workerAllowAdaptiveUpdate_ {false};
 };
 
 #endif

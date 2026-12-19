@@ -393,6 +393,16 @@ void NTIDGxfp5130Sensor::close() {
             client_->close();
             client_.reset();
         }
+        clearActiveRequest(activeRequest_);
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        resetOperationStateLocked();
+        pendingRequest_.reset();
+        activeRequest_.reset();
+        workerEnrollOpId_ = 0;
+        pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+        workerMatchOpId_ = 0;
+        workerGallery_.clear();
+        workerAllowAdaptiveUpdate_ = false;
         return;
     }
 
@@ -420,6 +430,12 @@ void NTIDGxfp5130Sensor::close() {
         sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
         tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
         lastError_.clear();
+        resetOperationStateLocked();
+        workerEnrollOpId_ = 0;
+        pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+        workerMatchOpId_ = 0;
+        workerGallery_.clear();
+        workerAllowAdaptiveUpdate_ = false;
     }
 }
 
@@ -524,7 +540,23 @@ void NTIDGxfp5130Sensor::clearActiveRequest(const std::shared_ptr<CaptureRequest
         activeRequest_.reset();
 }
 
+void NTIDGxfp5130Sensor::resetOperationStateLocked() {
+    activeOpId_ = 0;
+    requestedMode_ = CaptureMode::Idle;
+    activeGallery_.clear();
+    allowAdaptiveUpdate_ = false;
+}
+
 void NTIDGxfp5130Sensor::workerLoop() {
+    enum class FingerFlow {
+        Idle = 0,
+        WaitDown,
+        Capturing,
+        WaitUp,
+    };
+
+    FingerFlow fingerFlow = FingerFlow::Idle;
+    int64_t nextFlowRetryMs = 0;
     std::shared_ptr<CaptureRequest> current;
     bool captureStarted = false;
 
@@ -577,6 +609,7 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     if (session_)
                         sessionMode_ = static_cast<int>(session_->mode());
                 }
+                fingerFlow = FingerFlow::Idle;
                 logMsg("session failed: %s", message.c_str());
                 if (current) {
                     finishCaptureRequest(current, false, "GXFP5130 session failed: " + message);
@@ -599,10 +632,64 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     const gxfp5130::ImageDarkFrame &dark = session_->darkFrame();
                     logMsg("activation complete: dark_frame=%dx%d", dark.rows, dark.cols);
                 }
+
+                uint64_t opId = 0;
+                CaptureMode mode = CaptureMode::Idle;
+                bool isActivated = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    opId = activeOpId_;
+                    mode = requestedMode_;
+                    isActivated = activated_;
+                }
+                const bool opActive = opId != 0 && mode != CaptureMode::Idle;
+
+                if (events.fingerDown && fingerFlow == FingerFlow::WaitDown && opActive) {
+                    if (callbacks_.onFingerDown)
+                        callbacks_.onFingerDown();
+                    if (mode == CaptureMode::PresenceDetect) {
+                        std::string armErr;
+                        if (session_->armFingerUp(now, &armErr) == 0) {
+                            fingerFlow = FingerFlow::WaitUp;
+                        } else {
+                            logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
+                            fingerFlow = FingerFlow::Idle;
+                            nextFlowRetryMs = now + 200;
+                        }
+                    } else {
+                        std::string requestErr;
+                        if (session_->requestCapture(now, &requestErr) == 0) {
+                            fingerFlow = FingerFlow::Capturing;
+                        } else {
+                            logMsg("GXFP5130 operation capture request failed: %s", requestErr.c_str());
+                            fingerFlow = FingerFlow::Idle;
+                            nextFlowRetryMs = now + 200;
+                        }
+                    }
+                }
+
                 if (events.imageReady) {
                     gxfp5130::DecodedImage image;
                     const bool gotImage = session_->takeImage(image);
-                    if (current) {
+                    if (fingerFlow == FingerFlow::Capturing) {
+                        if (opActive) {
+                            if (!gotImage) {
+                                logMsg("GXFP5130 operation capture completed without a decoded image");
+                                if (mode == CaptureMode::Enroll && callbacks_.onCaptureFeedback)
+                                    callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
+                            } else {
+                                processOperationImage(mode, opId, image);
+                            }
+                        }
+                        std::string armErr;
+                        if (session_->armFingerUp(now, &armErr) == 0) {
+                            fingerFlow = FingerFlow::WaitUp;
+                        } else {
+                            logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
+                            fingerFlow = FingerFlow::Idle;
+                            nextFlowRetryMs = now + 200;
+                        }
+                    } else if (current) {
                         const std::shared_ptr<CaptureRequest> request = current;
                         current.reset();
                         captureStarted = false;
@@ -630,13 +717,39 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     }
                 }
 
-                bool isActivated = false;
+                if (events.fingerUp && fingerFlow == FingerFlow::WaitUp) {
+                    if (callbacks_.onFingerUp)
+                        callbacks_.onFingerUp();
+                    fingerFlow = FingerFlow::Idle;
+                }
+
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
+                    opId = activeOpId_;
+                    mode = requestedMode_;
                     isActivated = activated_;
                 }
+                const bool stillActive = opId != 0 && mode != CaptureMode::Idle;
+
+                if (session_ && isActivated && now >= nextFlowRetryMs) {
+                    if (stillActive) {
+                        if (fingerFlow == FingerFlow::Idle) {
+                            std::string armErr;
+                            if (session_->armFingerDown(now, &armErr) == 0) {
+                                fingerFlow = FingerFlow::WaitDown;
+                            } else {
+                                logMsg("FDT WAIT_DOWN arm failed: %s", armErr.c_str());
+                                nextFlowRetryMs = now + 200;
+                            }
+                        }
+                    } else if (fingerFlow == FingerFlow::WaitDown || fingerFlow == FingerFlow::Idle) {
+                        session_->disarmFingerDetection();
+                        fingerFlow = FingerFlow::Idle;
+                    }
+                }
+
                 if (current && !captureStarted && isActivated && !current->cancelled && session_ &&
-                    session_->mode() == gxfp5130::SessionMode::Idle) {
+                    !stillActive && session_->mode() == gxfp5130::SessionMode::Idle) {
                     std::string requestErr;
                     const int reqRc = session_->requestCapture(now, &requestErr);
                     if (reqRc != 0) {
@@ -669,6 +782,145 @@ void NTIDGxfp5130Sensor::workerLoop() {
         pendingRequest_.reset();
     }
     finishCaptureRequest(pending, false, "GXFP5130 sensor is closing");
+    workerEnrollOpId_ = 0;
+    pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+    workerMatchOpId_ = 0;
+    workerGallery_.clear();
+    workerAllowAdaptiveUpdate_ = false;
+}
+
+void NTIDGxfp5130Sensor::processOperationImage(CaptureMode mode,
+                                              uint64_t capturedOpId,
+                                              const gxfp5130::DecodedImage &image) {
+    if (capturedOpId == 0 || mode == CaptureMode::Idle)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (activeOpId_ != capturedOpId || requestedMode_ == CaptureMode::Idle)
+            return;
+    }
+
+    if (mode == CaptureMode::Enroll) {
+        if (workerEnrollOpId_ != capturedOpId) {
+            pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+            workerEnrollOpId_ = capturedOpId;
+        }
+        gxfp5130::SigfmQualityReport quality;
+        if (!matcher_.enrollFrame(pendingEnrollTemplate_, image, &quality)) {
+            if (options_.verbose) {
+                logMsg("enroll sample rejected: %s (kp=%u cov=%.2f)",
+                       quality.rejectReason.empty() ? "retry" : quality.rejectReason.c_str(),
+                       quality.keypointCount,
+                       quality.coverageRatio);
+            }
+            bool stillActive = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                stillActive = activeOpId_ == capturedOpId && requestedMode_ == CaptureMode::Enroll;
+            }
+            if (stillActive && callbacks_.onCaptureFeedback) {
+                const NTIDCaptureFeedback fb = quality.coverageRatio < 0.35f
+                                                   ? NTIDCaptureFeedback::InsufficientArea
+                                                   : NTIDCaptureFeedback::PoorQuality;
+                callbacks_.onCaptureFeedback(capturedOpId, fb);
+            }
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (activeOpId_ != capturedOpId || requestedMode_ != CaptureMode::Enroll)
+                return;
+        }
+
+        const uint32_t target = staticDescriptor().enrollSamples
+                                    ? staticDescriptor().enrollSamples
+                                    : matcher_.recommendedEnrollSamples();
+        const uint32_t count = static_cast<uint32_t>(pendingEnrollTemplate_.samples.size());
+        if (callbacks_.onEnrollProgress)
+            callbacks_.onEnrollProgress(capturedOpId, count, target);
+
+        if (count >= target) {
+            std::vector<uint8_t> serialized;
+            const bool ok = matcher_.finalizeEnroll(pendingEnrollTemplate_) &&
+                            matcher_.serializeTemplate(pendingEnrollTemplate_, serialized) &&
+                            !serialized.empty();
+            pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (activeOpId_ == capturedOpId)
+                    requestedMode_ = CaptureMode::Idle;
+            }
+            if (ok) {
+                if (callbacks_.onEnrollCompleted)
+                    callbacks_.onEnrollCompleted(capturedOpId, serialized);
+            } else {
+                if (callbacks_.onEnrollFailed)
+                    callbacks_.onEnrollFailed(capturedOpId, "failed to finalize GXFP5130 template");
+            }
+        }
+        return;
+    }
+
+    if (mode == CaptureMode::Match) {
+        if (workerMatchOpId_ != capturedOpId) {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (activeOpId_ != capturedOpId || requestedMode_ != CaptureMode::Match)
+                    return;
+                workerGallery_ = activeGallery_;
+                workerAllowAdaptiveUpdate_ = allowAdaptiveUpdate_;
+                workerMatchOpId_ = capturedOpId;
+            }
+        }
+
+        std::vector<gxfp5130::SigfmGalleryEntry> galleryView;
+        galleryView.reserve(workerGallery_.size());
+        for (GallerySlot &slot : workerGallery_) {
+            gxfp5130::SigfmGalleryEntry entry {};
+            entry.uid = slot.uid;
+            memcpy(entry.uuid, slot.uuid, 16);
+            entry.tmpl = &slot.tmpl;
+            galleryView.push_back(entry);
+        }
+
+        gxfp5130::SigfmQualityReport quality;
+        const gxfp5130::SigfmMatchResult result =
+            matcher_.matchImage(image, galleryView, workerAllowAdaptiveUpdate_, &quality);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (activeOpId_ != capturedOpId || requestedMode_ != CaptureMode::Match)
+                return;
+        }
+
+        if (options_.verbose) {
+            logMsg("match verify matched=%d score=%u kp=%u matched_kp=%u gallery=%zu",
+                   result.matched ? 1 : 0,
+                   result.score,
+                   result.keypointCount,
+                   result.matchedKeypoints,
+                   galleryView.size());
+        }
+
+        if (result.matched && result.matchedGalleryIndex >= 0 &&
+            static_cast<size_t>(result.matchedGalleryIndex) < workerGallery_.size()) {
+            const GallerySlot &hit = workerGallery_[static_cast<size_t>(result.matchedGalleryIndex)];
+            std::vector<uint8_t> updatedBlob;
+            if (result.templateUpdated) {
+                (void)matcher_.serializeTemplate(
+                    workerGallery_[static_cast<size_t>(result.matchedGalleryIndex)].tmpl, updatedBlob);
+            }
+            if (callbacks_.onMatchResult) {
+                callbacks_.onMatchResult(capturedOpId,
+                                         hit.uid,
+                                         hit.uuid,
+                                         updatedBlob.empty() ? nullptr : &updatedBlob);
+            }
+        } else {
+            if (callbacks_.onNoMatch)
+                callbacks_.onNoMatch(capturedOpId);
+        }
+    }
 }
 
 bool NTIDGxfp5130Sensor::captureWithFreshSession(const std::string &outputPath,
@@ -1098,20 +1350,64 @@ bool NTIDGxfp5130Sensor::runStandaloneTool(const std::string &tool,
     return INTIDSensorDriver::runStandaloneTool(tool, arg, outputOut, errorOut);
 }
 
+bool NTIDGxfp5130Sensor::armCaptureMode(CaptureMode mode,
+                                         uint64_t opId,
+                                         const std::vector<GallerySlot> *gallery,
+                                         bool allowAdaptiveUpdate,
+                                         std::string *errorOut) {
+    if (!open_.load())
+        return failWith(errorOut, "GXFP5130 sensor is not open");
+    if (opId == 0)
+        return failWith(errorOut, "GXFP5130 operation requires a non-zero op id");
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (sleeping_)
+            return failWith(errorOut, "GXFP5130 sensor is sleeping");
+        if (sessionFailed_)
+            return failWith(errorOut, "GXFP5130 session failed: " + lastError_);
+        if (stopWorker_.load())
+            return failWith(errorOut, "GXFP5130 sensor worker is not running");
+        if (pendingRequest_ || (activeRequest_ && !activeRequest_->done))
+            return failWith(errorOut, "GXFP5130 capture already in progress");
+        activeOpId_ = opId;
+        requestedMode_ = mode;
+        activeGallery_.clear();
+        if (gallery)
+            activeGallery_ = *gallery;
+        allowAdaptiveUpdate_ = allowAdaptiveUpdate;
+    }
+    stateCv_.notify_all();
+    return true;
+}
+
 bool NTIDGxfp5130Sensor::startEnroll(uint64_t opId,
                                      uint32_t uid,
                                      const uint8_t identityUUID[16],
                                      std::string *errorOut) {
-    (void)opId;
     (void)uid;
     (void)identityUUID;
-    (void)options_;
-    return failWith(errorOut, "GXFP5130 enroll/capture is not implemented yet (stage 5)");
+    return armCaptureMode(CaptureMode::Enroll, opId, nullptr, false, errorOut);
 }
 
 bool NTIDGxfp5130Sensor::continueEnroll(uint64_t opId, std::string *errorOut) {
-    (void)opId;
-    return failWith(errorOut, "GXFP5130 enroll/capture is not implemented yet (stage 5)");
+    if (!open_.load())
+        return failWith(errorOut, "GXFP5130 sensor is not open");
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (activeOpId_ != opId)
+            return failWith(errorOut, "GXFP5130 enroll operation is not active");
+        if (sleeping_)
+            return failWith(errorOut, "GXFP5130 sensor is sleeping");
+        if (sessionFailed_)
+            return failWith(errorOut, "GXFP5130 session failed: " + lastError_);
+        if (stopWorker_.load())
+            return failWith(errorOut, "GXFP5130 sensor worker is not running");
+        requestedMode_ = CaptureMode::Enroll;
+        activeGallery_.clear();
+        allowAdaptiveUpdate_ = false;
+    }
+    stateCv_.notify_all();
+    return true;
 }
 
 bool NTIDGxfp5130Sensor::startMatch(uint64_t opId,
@@ -1119,19 +1415,39 @@ bool NTIDGxfp5130Sensor::startMatch(uint64_t opId,
                                     bool extendEnroll,
                                     bool allowAdaptiveUpdate,
                                     std::string *errorOut) {
-    (void)opId;
-    (void)gallery;
     (void)extendEnroll;
-    (void)allowAdaptiveUpdate;
-    return failWith(errorOut, "GXFP5130 match/capture is not implemented yet (stage 5)");
+    if (!open_.load())
+        return failWith(errorOut, "GXFP5130 sensor is not open");
+
+    std::vector<GallerySlot> decoded;
+    decoded.reserve(gallery.size());
+    for (const NTIDIdentityBlob &item : gallery) {
+        if (item.data.empty())
+            continue;
+        GallerySlot slot {};
+        if (!matcher_.deserializeTemplate(item.data.data(), item.data.size(), slot.tmpl))
+            continue;
+        slot.uid = item.uid;
+        memcpy(slot.uuid, item.uuid, 16);
+        decoded.push_back(std::move(slot));
+    }
+    return armCaptureMode(CaptureMode::Match, opId, &decoded, allowAdaptiveUpdate, errorOut);
 }
 
 bool NTIDGxfp5130Sensor::startPresenceDetect(uint64_t opId, std::string *errorOut) {
-    (void)opId;
-    return failWith(errorOut, "GXFP5130 presence detection is not implemented yet (stage 5)");
+    return armCaptureMode(CaptureMode::PresenceDetect, opId, nullptr, false, errorOut);
 }
 
-void NTIDGxfp5130Sensor::cancelOperation(uint64_t opId) { (void)opId; }
+void NTIDGxfp5130Sensor::cancelOperation(uint64_t opId) {
+    if (!open_.load())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (opId == 0 || activeOpId_ == opId)
+            resetOperationStateLocked();
+    }
+    stateCv_.notify_all();
+}
 
 void NTIDGxfp5130Sensor::prepareForSleep() {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
@@ -1156,6 +1472,12 @@ void NTIDGxfp5130Sensor::prepareForSleep() {
         sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
         tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
         lastError_.clear();
+        resetOperationStateLocked();
+        workerEnrollOpId_ = 0;
+        pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+        workerMatchOpId_ = 0;
+        workerGallery_.clear();
+        workerAllowAdaptiveUpdate_ = false;
     }
 }
 
@@ -1225,6 +1547,12 @@ void NTIDGxfp5130Sensor::handleWake() {
         sessionMode_ = static_cast<int>(session_->mode());
         tlsPhase_ = static_cast<int>(session_->tlsPhase());
         lastError_.clear();
+        resetOperationStateLocked();
+        workerEnrollOpId_ = 0;
+        pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+        workerMatchOpId_ = 0;
+        workerGallery_.clear();
+        workerAllowAdaptiveUpdate_ = false;
     }
     stopWorker_.store(false);
     worker_ = std::thread(&NTIDGxfp5130Sensor::workerLoop, this);
@@ -1295,6 +1623,10 @@ bool NTIDGxfp5130Sensor::handleControlCommand(const std::string &cmd,
             }
             if (stopWorker_.load()) {
                 replyOut = "error: GXFP5130 sensor worker is not running\n";
+                return true;
+            }
+            if (requestedMode_ != CaptureMode::Idle || activeOpId_ != 0) {
+                replyOut = "error: GXFP5130 operation already in progress\n";
                 return true;
             }
             if (pendingRequest_ || (activeRequest_ && !activeRequest_->done)) {

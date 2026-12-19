@@ -196,6 +196,13 @@ int Session::armFingerUp(int64_t nowMs, std::string *errorOut) {
     return 0;
 }
 
+void Session::disarmFingerDetection() {
+    if (mode_ != SessionMode::WaitFingerDown && mode_ != SessionMode::WaitFingerUp)
+        return;
+    (void)fdt_.setMode(FdtMode::Idle, sendFn(), 0);
+    mode_ = SessionMode::Idle;
+}
+
 int Session::requestCaptureInternal() {
     if (tlsPhase_ != TlsPhase::Connected && tlsPhase_ != TlsPhase::Done)
         return -EBUSY;

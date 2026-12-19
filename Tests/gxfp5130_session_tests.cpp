@@ -710,6 +710,24 @@ void testSessionFullFlow(std::string &unusedTmpPath) {
     EXPECT_EQ_U64(session.darkFrame().cols, 25);
     EXPECT_EQ_U64(session.darkFrame().pixels.size(), 64U * 25U);
 
+    // FDT finger arming/disarming is local for disarm (no device command).
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
+    const size_t sentBeforeArm = fake.asyncCmds.size();
+    EXPECT_TRUE(session.armFingerDown(1150, &err) == 0);
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::WaitFingerDown);
+    EXPECT_TRUE(fake.asyncCmds.size() > sentBeforeArm);
+    const size_t sentAfterArm = fake.asyncCmds.size();
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
+    EXPECT_EQ_U64(fake.asyncCmds.size(), sentAfterArm);
+    EXPECT_TRUE(session.armFingerUp(1160, &err) == 0);
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::WaitFingerUp);
+    const size_t sentAfterUp = fake.asyncCmds.size();
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
+    EXPECT_EQ_U64(fake.asyncCmds.size(), sentAfterUp);
+
     // Second capture applies FPN using the dark frame.
     EXPECT_TRUE(session.requestCapture(1200, &err) == 0);
     EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Capturing);
