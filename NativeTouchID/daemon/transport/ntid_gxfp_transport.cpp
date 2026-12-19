@@ -92,6 +92,28 @@ int NTIDGxfpTransport::flushRxq() {
     return errnoFromIoReturn(client_.flushRx());
 }
 
+int NTIDGxfpTransport::sendAsyncCommand(uint8_t cmd, const uint8_t *payload, size_t payloadLength) {
+    std::vector<uint8_t> goodixBody;
+    if (!gxfp5130::buildGoodixFrame(cmd, payload, payloadLength, goodixBody))
+        return -EMSGSIZE;
+    return sendMp(gxfp5130::kMpTypeCmd, goodixBody.data(), goodixBody.size());
+}
+
+int NTIDGxfpTransport::sendAckCommand(uint8_t cmd,
+                                      const uint8_t *payload,
+                                      size_t payloadLength,
+                                      uint32_t tries,
+                                      uint32_t retryDelayUs) {
+    std::vector<uint8_t> body;
+    return requestSelected(cmd,
+                           gxfp5130::kCmdAck,
+                           payload,
+                           payloadLength,
+                           body,
+                           tries ? tries : 1U,
+                           retryDelayUs);
+}
+
 int NTIDGxfpTransport::requestSelected(uint8_t reqCmd,
                                        uint8_t expectCmd,
                                        const uint8_t *payload,
@@ -241,5 +263,30 @@ int NTIDGxfpTransport::readOtp(std::vector<uint8_t> &otpOut) {
         frame.cmd != gxfp5130::kCmdReadOtp || !frame.payload)
         return -EBADMSG;
     otpOut.assign(frame.payload, frame.payload + frame.payloadLength);
+    return 0;
+}
+
+int NTIDGxfpTransport::uploadConfigMcu(const uint8_t *cfg, size_t length, uint8_t &ackStatusOut) {
+    ackStatusOut = 0xFFU;
+    if (!cfg || length == 0 || length > 0xF000U)
+        return -EINVAL;
+    std::vector<uint8_t> body;
+    int rc = requestSelected(gxfp5130::kCmdUploadConfigMcu,
+                             gxfp5130::kCmdAck,
+                             cfg,
+                             length,
+                             body,
+                             2U,
+                             kDefaultRetryDelayUs);
+    if (rc != 0)
+        return rc;
+    gxfp5130::GoodixFrameView frame {};
+    if (!gxfp5130::parseGoodixFrame(body.data(), body.size(), frame) || !frame.checksumOk ||
+        frame.cmd != gxfp5130::kCmdAck)
+        return -EBADMSG;
+    if (frame.payload && frame.payloadLength > 0)
+        ackStatusOut = frame.payload[0];
+    else
+        ackStatusOut = 0;
     return 0;
 }
