@@ -1,6 +1,8 @@
-# Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–3
+# Портирование Goodix GXFP5130 в NativeTouchID — этапы 1–6
 
-Статус: **этапы 1–3 завершены и live-проверены; этапы 4–6 не начаты**.
+Статус: **этапы 1–3 live-проверены; этапы 4–6 реализованы локально и покрыты
+synthetic/unit-тестами; live-проверка этапов 4–6 не выполнялась** (нет
+подтверждённого валидного PSK и отдельного согласования на live-команды).
 Live-проверки этапов 2 и 3 выполнены через временный OpenCore-профиль на
 флешке (без установки kext в `/Library/Extensions`); read-only probe,
 `GetVersion`/`0xA8`, `QueryMcuState`/`0xAF→0xAE`, `0x82`, chip id и отказ
@@ -140,11 +142,19 @@ PSK server**:
 - `Tools/install_daemon.sh`:
   - ставит `/usr/local/libexec/ntidd`, `/usr/local/bin/ntidctl`,
     `/Library/LaunchDaemons/com.lzhoang2801.ntidd.plist`;
-  - ищет `sensor_id` через `ntidd --list-sensors` (`present=1`);
-  - ожидает `<sensor_id>.psk` или `<sensor_id>.dpapi` в каталоге скрипта, проверяет
-    SHA-256 PSK по `psk_sha256=` из `--probe-only`;
-  - при наличии Windows-проvisioned custom PSK выгружает `<sensor_id>.dpapi` и просит
-    расшифровать на Windows через `Tools/decrypt_psk.bat`.
+  - перед заменой/удалением сохраняет существующие plist/бинарники/`/var/db/NativeTouchID`
+    в `/var/db/NativeTouchID-backups/<timestamp>/` (root-only, `0700`);
+  - ищет `sensor_id` через `ntidd --list-sensors` (`present=1`, включая ACPI-сенсор
+    `gxfp5130` с `transport=acpi`);
+  - для `goodix533c` сохраняет прежний сценарий `<sensor_id>.psk`/`.dpapi` и проверку
+    SHA-256 PSK по `psk_sha256=` из `--probe-only`; при наличии Windows-provisioned
+    custom PSK выгружает `<sensor_id>.dpapi` для расшифровки на Windows через
+    `Tools/decrypt_psk.bat`;
+  - для `gxfp5130` требует валидный `/var/db/NativeTouchID/gxfp5130.psk` (32 raw или
+    64 hex, regular file без symlink, `root:wheel 0600`) либо `<DIR>/gxfp5130.psk`;
+    без него устанавливает файлы, но не запускает LaunchDaemon и не трогает сенсор.
+    PSK никогда не читается из сенсора и не записывается в него; временные
+    `<DIR>/gxfp5130.psk`/`.dpapi` удаляются после успешной установки.
 
 ---
 
@@ -711,10 +721,10 @@ FDT (`flow/fdt.c`):
 | Команды | Таймауты `D4` расходятся (500 ms userspace vs 15000 µs kernel) | подтвердить на трассе; не выполнять reset/production без подтверждения |
 | Прошивка/PSK сенсора | `E0`, `BB010002` upload, `A1` reset могут изменить состояние | на ранних этапах только read-only (`A8`, `AE`, `82`/`A6` с осторожностью); recovery — только с планом восстановления |
 | OpenCV/SIGFM | Решено в этапе 5: собственная BSD-3-Clause реализация `matcher/gxfp5130` без OpenCV/LGPL, исходники upstream не копировались | проверить качество/score на реальных изображениях GXFP5130 и при необходимости откалибровать порог; формат шаблона не совместим с libfprint/OpenCV |
-| Matcher | GXFP5130 matcher и callbacks в `NTIDGxfp5130Sensor` реализованы; responder/store работают с opaque blob и изоляцией по `driverID`; 533C не затронут | live self-enroll/self-match, чужой палец, перезапуск daemon с шаблоном из store, adaptive/extend-enroll; обработка ошибок сессии в responder — этап 6 |
+| Matcher | GXFP5130 matcher, callbacks и lifecycle в `NTIDGxfp5130Sensor` реализованы локально; responder/store работают с opaque blob и изоляцией по `driverID`; Milan matcher/`goodix_milan` не менялись, 533C покрыт сборкой/тестами | live self-enroll/self-match, чужой палец, перезапуск daemon с шаблоном из store, adaptive/extend-enroll, калибровка порога; live-проверка этапа 6 не выполнялась |
 | Kext/daemon ABI | Новый UserClient должен быть независим от ABI v2 | версионировать новый ABI, проверять в daemon |
 | Daemon gating | daemon выходит без ACM patch и не смотрит ACPI-сенсоры | расширить standby/discovery; проверить на целевой macOS 15.8.3 |
-| Установщик | `install_daemon.sh` ожидает USB presence и `psk_sha256=` | адаптировать probe/list/PSK-check для GXFP, сохранить совместимость 533C |
+| Установщик | `install_daemon.sh` адаптирован локально: non-USB `gxfp5130`, проверка `gxfp5130.psk` (формат/тип/права), отказ от запуска без PSK, сценарий Windows DPAPI, бэкап и очистка временных файлов; 533C-ветка сохранена | проверить установку/удаление на живой системе после получения валидного PSK и согласования `sudo`; live-установка не выполнялась |
 | Код/лицензии | Исходники Linux — справочные, лицензии отличаются от BSD-3-Clause проекта | не копировать дословно без проверки; фиксировать происхождение кода |
 
 ---
@@ -1098,6 +1108,146 @@ FDT (`flow/fdt.c`):
     sudo/PAM и `ntidctl`;
   - 533C-путь регрессионно не сломан (сборка/тесты/проверка кода);
   - документирован план восстановления и отката (kext/daemon/PSK/конфиг).
+
+**Статус реализации этапа 6 (код, synthetic/unit-тесты и сборка готовы; live-проверка не выполнялась):**
+
+- Lifecycle/ошибки responder:
+  - в `NTIDSensorCallbacks` добавлен аддитивный optional callback
+    `onOperationFailed(uint64_t opId, const std::string &reason)`;
+    `ntid_daemon_main.cpp` связывает его с
+    `NTIDBridgeResponder::handleSensorOperationFailed()`;
+  - `NTIDBridgeResponder::onQueueSensorOperationFailed()` валидирует
+    `opId`/`activeOp_`, логирует ошибку, полностью сбрасывает active state
+    (`UID`/`UUID`/ACM/extend/флаги), вызывает `sensor_->cancelOperation(opId)`
+    и отправляет `BM_ORDINAL_ENROLL_CANCELLED` / `BM_ORDINAL_MATCH_CANCELLED` /
+    `BM_ORDINAL_PRESENCE_DETECT_CANCELLED`; `resetActiveOp()` очищает все
+    связанные поля; `replaceActiveOp()` перед новым `Enroll`/`Match`/
+    `PresenceDetect` отменяет предыдущую операцию драйвера, чтобы stale
+    callbacks не попадали в новый `opId`;
+  - control-команды драйвера (включая ручной `capture`, ожидающий касание до
+    45 с) вынесены в отдельную serial-очередь `sensorControlQueue_`;
+    базовые `status`/`sensors`/`list`/`clear` остаются на bridge-очереди,
+    поэтому ожидание capture не блокирует cancel/BridgeXPC/sleep-wake;
+    `stopOnQueue()` дожидается завершения очереди драйвера.
+- Worker `NTIDGxfp5130Sensor`:
+  - добавлена явная машина `FingerFlow` (`Idle`/`WaitDown`/`Capturing`/`WaitUp`)
+    с `flowOpId`, `flowMode` и `fingerDownLatched`; `onFingerDown` и
+    `onFingerUp` парно сбалансированы при нормальном завершении, отмене,
+    ошибке `armFingerUp`/`requestCapture`, смене операции, sleep и close;
+    устаревшие `imageReady` для неактивного `opId` отбрасываются без
+    обработки; `WaitDown` при отмене/замене операции снимается локально без
+    команд сенсору; `WaitUp` при завершении/отмене операции снимается
+    локально с немедленным сбалансированным `onFingerUp`, не дожидаясь
+    FDT retry/timeout;
+  - `Session::disarmFingerDetection()` сбрасывает локальный `FdtFlow` в
+    `Idle`/`Capturing`/`WaitFinger*` без отправки `FDT_MODE`/`FDT_DOWN`/`FDT_UP`
+    (в `Capturing` режим сессии не меняется); повторное вооружение заново
+    отправляет полный mode/down sequence;
+  - fatal-ошибка `pump`/`events.error`: worker фиксирует `sessionFailed_`,
+    `lastError_`, сбрасывает `activeOpId_`/`requestedMode_`/gallery/templates,
+    завершает pending/current manual capture, снимает `onFingerUp`, выполняет
+    best-effort `Session::shutdown(true)` (`0x0E` + `0xD2`, без reset-команд),
+    затем ровно один раз вызывает `onOperationFailed`; ошибка `armFingerUp`
+    после обработки кадра также сбрасывает операцию и уведомляет responder;
+  - `close()` после join worker очищает callbacks; `prepareForSleep()` при
+    активной операции уведомляет responder через `onOperationFailed` (операция
+    отменяется в UI), сбрасывает manual capture и вызывает
+    `shutdown(true)`; `handleWake()` перечитывает PSK, открывает/активирует
+    новую сессию и worker либо помечает `sessionFailed_` с понятной ошибкой
+    (повтор — на следующем sleep/wake или после перезапуска daemon).
+- Установщик `Tools/install_daemon.sh`:
+  - выбирает первый `present=1` из `--list-sensors` (для `gxfp5130` это
+    `transport=acpi`); для `gxfp5130` не использует `psk_sha256=`/`extract-psk`
+    (их нет в probe), проверяет локальный или установленный `gxfp5130.psk` на
+    regular file без symlink, 32 raw/64 hex и размер входа перед чтением;
+    устанавливает state-файл с `root:wheel 0600`; без валидного PSK не делает
+    `launchctl bootstrap` и печатает инструкцию для Windows DPAPI/`decrypt_psk.bat`
+    без вывода секрета;
+  - после успешной установки удаляет временные `<DIR>/gxfp5130.psk`/`.dpapi`
+    (как и для 533C), а 533C-ветка `extract-psk`/сверки hash сохранена;
+  - добавлены `bash -n`-проверка и проверка helper-функций на временном
+    каталоге (без `sudo`/установки).
+- Проверки: `./Tools/run_tests.sh` — все 6 бинарников зелёные;
+  `gxfp5130_session_tests.cpp` дополнен локальным disarm в `Idle`/`Capturing`;
+  `xcodebuild -jobs 4 -scheme NativeTouchID -configuration Debug/Release build
+  CODE_SIGNING_ALLOWED=NO` — `BUILD SUCCEEDED` для обеих конфигураций.
+- **Live не выполнялось:** валидный PSK не получен, live `0xD0`/`0x20`/`0xD2`/
+  `0x0E`, FDT down/up, enroll/match/no-match, System Settings/PAM/`sudo`,
+  sleep/wake и установка LaunchDaemon не запускались. Открытые вопросы:
+  handshake с реальным PSK, длинные MP/TLS-обмены, chunked RX > `0xE00`,
+  IRQ pin 75, PADCFG RMW, таймауты `D4`, реальная точность matcher и порог
+  `40`, поведение FDT при удержании пальца/отмене, совместимость с VoodooGPIO.
+
+### 10.1 Live-чеклист этапа 6 (требует валидного PSK и явного согласования)
+
+Статус: **не выполнялся; live-команды и `sudo` запрещены без отдельного
+подтверждения пользователя.** Цель — проверить нативный Touch ID в System
+Settings, sudo/PAM и `ntidctl`, не меняя EFI/OpenCore, NVRAM, Windows,
+`/Library/Extensions` и прошивку сенсора.
+
+**Предусловия:**
+
+- Получен валидный `gxfp5130.psk` (32 raw или 64 hex), известен его SHA-256;
+  если PSK расшифрован из `Goodix_Cache.bin` на Windows — отдельно отмечено,
+  что актуальность cache не подтверждена, и PSK сенсора не перезаписывается.
+- Снят бэкап текущих `/Library/LaunchDaemons/com.lzhoang2801.ntidd.plist`,
+  `/usr/local/libexec/ntidd`, `/usr/local/bin/ntidctl`,
+  `/var/db/NativeTouchID` и `/etc/pam.d/sudo_local` (если есть) на
+  пользовательский диск; известен план отката из раздела 11.
+- Есть явное подтверждение на: `sudo`, временную загрузку test kext
+  (`kmutil load --bundle-path ...` без правки EFI/`/Library/Extensions`),
+  запуск/остановку daemon, sleep/wake и live-команды `0xD0`/`0x20`/`0xD2`/
+  `0x0E` и FDT `WAIT_DOWN`/`WAIT_UP`. Отдельно запрещены `0xE0`, `0xA1`,
+  `0x90` без согласования, upload/provisioning PSK, запись в `GPI0` и любые
+  изменения EFI/NVRAM/Windows.
+
+**Шаги (каждый — только после подтверждения):**
+
+1. Read-only до установки:
+   - `kextstat | grep -i 'NativeTouchID\|VoodooGPIO'`;
+   - `build/<Config>/ntidd/ntidd --list-sensors` (или установленный
+     `/usr/local/libexec/ntidd --list-sensors`);
+   - `... --sensor gxfp5130 --probe-only` — ожидаются `present=1`,
+     `gpio_ready=1`, `bridge_ready=1`, ожидаемый `chip_id`/`vendor`; ничего не
+     писать в сенсор при неуспехе.
+2. Загрузить временный test kext только по согласованию; проверить
+   `ioreg -l -w0 | grep -i GXFP` и отсутствие изменений в EFI.
+3. Установить daemon через `./install_daemon.sh` (проверит `gxfp5130.psk`,
+   сделает бэкап и запустит LaunchDaemon) либо запустить `ntidd` вручную с
+   согласованным `--opt psk-file=...`; проверить лог: `opened chip=0x...`,
+   `activation complete: dark_frame=...`.
+4. Read-only проверки: `sudo ntidctl status`, `sudo ntidctl info`,
+   `sudo ntidctl psk-info`, `sudo ntidctl sensors`, `sudo ntidctl list` —
+   убедиться, что `op=idle`, `sensor=gxfp5130...`, PSK не печатается.
+5. System Settings → Touch ID & Password → Add Fingerprint: enroll должен
+   принимать 16 образцов с progress/feedback; проверить успешный
+   `BM_STATUS_ENROLL_RESULT`, затем сохранение шаблона в `ntidctl list`.
+6. Match/разблокировка своим пальцем, no-match чужим пальцем/NULL,
+   adaptive/extend-enroll (если доступно в UI), проверить отсутствие
+   ложных accept и корректные `BM_STATUS_MATCH_RESULT`/no-match.
+7. По согласованию включить PAM (`/etc/pam.d/sudo_local` из шаблона),
+   проверить `sudo -v` с Touch ID и откат файла после теста.
+8. Sleep/wake по согласованию: проверить логи cleanup `0x0E`/`0xD2`,
+   повторный `activation complete` после wake, восстановление enroll/match;
+   смоделировать отмену операции во время ожидания и во время capture.
+9. Перезапуск daemon по согласованию (`launchctl kickstart -k ...`) и
+   проверка, что шаблон сохранился и match снова работает; 10+ циклов
+   unlock/reboot-sleep.
+10. Только при отдельном согласовании — ручной
+    `sudo ntidctl capture /tmp/ntid_gxfp_test.pgm` (проверяет `0xD0`/FDT/
+    `0x20`, безопасно остановить при ошибке), затем удалить тестовый файл.
+11. Завершить тест: остановить daemon, выгрузить test kext, удалить
+    временные PSK/вывод capture, восстановить бэкапы/plist/PAM и проверить
+    `kextstat`, `ioreg` и отсутствие изменений EFI/Windows/NVRAM. При
+    необходимости штатной перезагрузки — только после согласования.
+
+**Критерии приёмки live-этапа 6:** enrollment 16/16 и сохранение шаблона;
+match/разблокировка System Settings; no-match чужим пальцем; `sudo -v`/PAM;
+шаблон переживает перезапуск daemon; sleep/wake и отмена операции без
+зависших finger-событий/операций; нет reset/PSK-write команд и изменений
+EFI/NVRAM/Windows; 533C-путь проходит сборку/тесты и не регрессирует.
+**При ошибке:** остановить daemon, не отправлять reset/upload PSK, выгрузить
+test kext и восстановить бэкап по разделу 11; зафиксировать логи без PSK.
 
 ---
 
