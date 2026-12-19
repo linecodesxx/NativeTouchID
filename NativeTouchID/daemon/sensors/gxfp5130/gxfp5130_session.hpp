@@ -76,8 +76,9 @@ public:
     int activate(int64_t nowMs, std::string *errorOut = nullptr);
     int armFingerDown(int64_t nowMs, std::string *errorOut = nullptr);
     int armFingerUp(int64_t nowMs, std::string *errorOut = nullptr);
-    // Disarms local FDT WAIT_DOWN/WAIT_UP flow without sending any device
-    // command. Used when an operation is cancelled between touches.
+    // Disarms the local FDT flow without sending any device command. Used
+    // when an operation is cancelled between touches; a later arm re-sends
+    // the full FDT mode/down sequence.
     void disarmFingerDetection();
     int requestCapture(int64_t nowMs, std::string *errorOut = nullptr);
 

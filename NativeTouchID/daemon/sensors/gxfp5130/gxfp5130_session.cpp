@@ -197,10 +197,15 @@ int Session::armFingerUp(int64_t nowMs, std::string *errorOut) {
 }
 
 void Session::disarmFingerDetection() {
-    if (mode_ != SessionMode::WaitFingerDown && mode_ != SessionMode::WaitFingerUp)
+    if (mode_ == SessionMode::Closed || mode_ == SessionMode::Failed)
         return;
+    // Local only: FdtFlow::setMode(Idle) drops the armed state without
+    // sending FDT_MODE/FDT_DOWN/FDT_UP to the device. Also reset the FDT
+    // flow when the session is Idle/Capturing so a later arm re-sends the
+    // full mode/down sequence instead of trusting stale armed state.
     (void)fdt_.setMode(FdtMode::Idle, sendFn(), 0);
-    mode_ = SessionMode::Idle;
+    if (mode_ == SessionMode::WaitFingerDown || mode_ == SessionMode::WaitFingerUp)
+        mode_ = SessionMode::Idle;
 }
 
 int Session::requestCaptureInternal() {

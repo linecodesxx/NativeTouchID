@@ -74,6 +74,10 @@ struct NTIDSensorCallbacks {
     std::function<void(uint64_t opId, uint32_t uid, const uint8_t uuid[16], const std::vector<uint8_t> *updatedBlob)>
         onMatchResult;
     std::function<void(uint64_t opId)> onNoMatch;
+    // Optional fatal-error notification for drivers whose active operation
+    // cannot continue (session/transport failure, sleep cleanup). Drivers
+    // must not send callbacks for an operation after this has fired.
+    std::function<void(uint64_t opId, const std::string &reason)> onOperationFailed;
     std::function<void(const std::string &message)> onLog;
 };
 

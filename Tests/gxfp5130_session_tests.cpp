@@ -727,10 +727,27 @@ void testSessionFullFlow(std::string &unusedTmpPath) {
     session.disarmFingerDetection();
     EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
     EXPECT_EQ_U64(fake.asyncCmds.size(), sentAfterUp);
+    // A later arm after WaitUp disarm sends the full mode/down sequence again.
+    EXPECT_TRUE(session.armFingerDown(1170, &err) == 0);
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::WaitFingerDown);
+    EXPECT_TRUE(fake.asyncCmds.size() > sentAfterUp);
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
+    // Disarming in Idle is a local no-op and keeps the session re-armable.
+    const size_t sentAfterRearm = fake.asyncCmds.size();
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Idle);
+    EXPECT_EQ_U64(fake.asyncCmds.size(), sentAfterRearm);
 
     // Second capture applies FPN using the dark frame.
     EXPECT_TRUE(session.requestCapture(1200, &err) == 0);
     EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Capturing);
+    // Disarming while Capturing is local, resets the FDT helper flow and
+    // must not change the active capture mode or send a device command.
+    const size_t sentBeforeCapturingDisarm = fake.asyncCmds.size();
+    session.disarmFingerDetection();
+    EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Capturing);
+    EXPECT_EQ_U64(fake.asyncCmds.size(), sentBeforeCapturingDisarm);
     ev = gxfp5130::SessionEvents {};
     EXPECT_TRUE(session.step(1201, ev) == 0);
     EXPECT_FALSE(ev.error);

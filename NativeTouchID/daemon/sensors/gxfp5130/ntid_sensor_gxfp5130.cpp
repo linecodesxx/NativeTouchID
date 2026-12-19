@@ -436,6 +436,7 @@ void NTIDGxfp5130Sensor::close() {
         workerMatchOpId_ = 0;
         workerGallery_.clear();
         workerAllowAdaptiveUpdate_ = false;
+        callbacks_ = {};
     }
 }
 
@@ -556,14 +557,32 @@ void NTIDGxfp5130Sensor::workerLoop() {
     };
 
     FingerFlow fingerFlow = FingerFlow::Idle;
+    uint64_t flowOpId = 0;
+    CaptureMode flowMode = CaptureMode::Idle;
+    bool fingerDownLatched = false;
     int64_t nextFlowRetryMs = 0;
     std::shared_ptr<CaptureRequest> current;
     bool captureStarted = false;
+
+    auto notifyFingerUpIfLatched = [this, &fingerDownLatched]() {
+        if (!fingerDownLatched)
+            return;
+        fingerDownLatched = false;
+        if (callbacks_.onFingerUp)
+            callbacks_.onFingerUp();
+    };
+    auto resetFlow = [&fingerFlow, &flowOpId, &flowMode]() {
+        fingerFlow = FingerFlow::Idle;
+        flowOpId = 0;
+        flowMode = CaptureMode::Idle;
+    };
 
     for (;;) {
         if (stopWorker_.load())
             break;
 
+        uint64_t topOpId = 0;
+        CaptureMode topMode = CaptureMode::Idle;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (!current && pendingRequest_) {
@@ -577,6 +596,23 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     activeRequest_.reset();
                 current.reset();
             }
+            topOpId = activeOpId_;
+            topMode = requestedMode_;
+        }
+        const bool topActive = topOpId != 0 && topMode != CaptureMode::Idle;
+        if (session_ && fingerFlow == FingerFlow::WaitDown && (!topActive || flowOpId != topOpId)) {
+            // Operation was cancelled/replaced before a finger-down event:
+            // drop the local FDT flow without sending a device command.
+            session_->disarmFingerDetection();
+            resetFlow();
+        } else if (session_ && fingerFlow == FingerFlow::WaitUp && (!topActive || flowOpId != topOpId)) {
+            // Operation ended/cancelled while waiting for finger-up. Balance
+            // the already emitted onFingerDown and return the local FDT flow
+            // to Idle without issuing device commands; no FDT retry/timeout is
+            // left running for an inactive operation.
+            session_->disarmFingerDetection();
+            notifyFingerUpIfLatched();
+            resetFlow();
         }
 
         gxfp5130::SessionEvents events {};
@@ -602,27 +638,55 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     else
                         message = "GXFP5130 session error";
                 }
+                uint64_t failedOpId = 0;
+                CaptureMode failedMode = CaptureMode::Idle;
+                std::shared_ptr<CaptureRequest> failedPending;
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     sessionFailed_ = true;
                     lastError_ = message;
-                    if (session_)
-                        sessionMode_ = static_cast<int>(session_->mode());
+                    activated_ = false;
+                    failedOpId = activeOpId_;
+                    failedMode = requestedMode_;
+                    resetOperationStateLocked();
+                    failedPending = pendingRequest_;
+                    pendingRequest_.reset();
                 }
-                fingerFlow = FingerFlow::Idle;
+
+                // Clear the UI finger-down state before reporting the fatal
+                // operation error, preserving callback ordering.
+                resetFlow();
+                notifyFingerUpIfLatched();
                 logMsg("session failed: %s", message.c_str());
+
+                if (session_) {
+                    // Best-effort 0x0E + 0xD2 cleanup (never reset commands);
+                    // errors are intentionally ignored.
+                    session_->shutdown(true);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Failed);
+                    tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Error);
+                }
+
+                if (failedOpId != 0 && failedMode != CaptureMode::Idle) {
+                    if (callbacks_.onOperationFailed)
+                        callbacks_.onOperationFailed(failedOpId, "GXFP5130 session failed: " + message);
+                }
+
                 if (current) {
                     finishCaptureRequest(current, false, "GXFP5130 session failed: " + message);
                     current.reset();
                     captureStarted = false;
                 }
-                std::shared_ptr<CaptureRequest> pending;
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    pending = pendingRequest_;
-                    pendingRequest_.reset();
-                }
-                finishCaptureRequest(pending, false, "GXFP5130 session failed: " + message);
+                finishCaptureRequest(failedPending, false, "GXFP5130 session failed: " + message);
+                workerEnrollOpId_ = 0;
+                pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
+                workerMatchOpId_ = 0;
+                workerGallery_.clear();
+                workerAllowAdaptiveUpdate_ = false;
+                nextFlowRetryMs = now + 200;
             } else {
                 if (events.activateComplete) {
                     {
@@ -644,26 +708,37 @@ void NTIDGxfp5130Sensor::workerLoop() {
                 }
                 const bool opActive = opId != 0 && mode != CaptureMode::Idle;
 
-                if (events.fingerDown && fingerFlow == FingerFlow::WaitDown && opActive) {
-                    if (callbacks_.onFingerDown)
-                        callbacks_.onFingerDown();
-                    if (mode == CaptureMode::PresenceDetect) {
-                        std::string armErr;
-                        if (session_->armFingerUp(now, &armErr) == 0) {
-                            fingerFlow = FingerFlow::WaitUp;
-                        } else {
-                            logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
-                            fingerFlow = FingerFlow::Idle;
-                            nextFlowRetryMs = now + 200;
-                        }
+                if (events.fingerDown && fingerFlow == FingerFlow::WaitDown) {
+                    if (!opActive || opId != flowOpId) {
+                        session_->disarmFingerDetection();
+                        resetFlow();
                     } else {
-                        std::string requestErr;
-                        if (session_->requestCapture(now, &requestErr) == 0) {
-                            fingerFlow = FingerFlow::Capturing;
+                        flowMode = mode;
+                        if (callbacks_.onFingerDown)
+                            callbacks_.onFingerDown();
+                        fingerDownLatched = true;
+                        std::string armErr;
+                        if (mode == CaptureMode::PresenceDetect) {
+                            if (session_->armFingerUp(now, &armErr) == 0) {
+                                fingerFlow = FingerFlow::WaitUp;
+                            } else {
+                                logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
+                                notifyFingerUpIfLatched();
+                                session_->disarmFingerDetection();
+                                resetFlow();
+                                nextFlowRetryMs = now + 200;
+                            }
                         } else {
-                            logMsg("GXFP5130 operation capture request failed: %s", requestErr.c_str());
-                            fingerFlow = FingerFlow::Idle;
-                            nextFlowRetryMs = now + 200;
+                            std::string requestErr;
+                            if (session_->requestCapture(now, &requestErr) == 0) {
+                                fingerFlow = FingerFlow::Capturing;
+                            } else {
+                                logMsg("GXFP5130 operation capture request failed: %s", requestErr.c_str());
+                                notifyFingerUpIfLatched();
+                                session_->disarmFingerDetection();
+                                resetFlow();
+                                nextFlowRetryMs = now + 200;
+                            }
                         }
                     }
                 }
@@ -672,22 +747,54 @@ void NTIDGxfp5130Sensor::workerLoop() {
                     gxfp5130::DecodedImage image;
                     const bool gotImage = session_->takeImage(image);
                     if (fingerFlow == FingerFlow::Capturing) {
-                        if (opActive) {
-                            if (!gotImage) {
-                                logMsg("GXFP5130 operation capture completed without a decoded image");
-                                if (mode == CaptureMode::Enroll && callbacks_.onCaptureFeedback)
-                                    callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-                            } else {
-                                processOperationImage(mode, opId, image);
-                            }
+                        const uint64_t capturedOpId = flowOpId;
+                        const CaptureMode capturedMode = flowMode;
+                        bool stillActive = false;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex_);
+                            stillActive = capturedOpId != 0 && activeOpId_ == capturedOpId &&
+                                          requestedMode_ == capturedMode;
                         }
-                        std::string armErr;
-                        if (session_->armFingerUp(now, &armErr) == 0) {
-                            fingerFlow = FingerFlow::WaitUp;
+                        if (!stillActive) {
+                            logMsg("discarding image for inactive operation op=%llu",
+                                   static_cast<unsigned long long>(capturedOpId));
+                        } else if (!gotImage) {
+                            logMsg("GXFP5130 operation capture completed without a decoded image");
+                            if (capturedMode == CaptureMode::Enroll && callbacks_.onCaptureFeedback)
+                                callbacks_.onCaptureFeedback(capturedOpId, NTIDCaptureFeedback::PoorQuality);
                         } else {
-                            logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
-                            fingerFlow = FingerFlow::Idle;
-                            nextFlowRetryMs = now + 200;
+                            processOperationImage(capturedMode, capturedOpId, image);
+                        }
+
+                        if (!stillActive) {
+                            // The operation was cancelled/replaced while the
+                            // capture was in flight. Balance the finger state
+                            // and reset the local FDT flow without sending
+                            // WAIT_UP for an operation nobody owns.
+                            notifyFingerUpIfLatched();
+                            session_->disarmFingerDetection();
+                            resetFlow();
+                        } else {
+                            std::string armErr;
+                            if (session_->armFingerUp(now, &armErr) == 0) {
+                                fingerFlow = FingerFlow::WaitUp;
+                            } else {
+                                logMsg("FDT WAIT_UP arm failed: %s", armErr.c_str());
+                                notifyFingerUpIfLatched();
+                                session_->disarmFingerDetection();
+                                resetFlow();
+                                nextFlowRetryMs = now + 200;
+                                uint64_t activeId = 0;
+                                {
+                                    std::lock_guard<std::mutex> lock(stateMutex_);
+                                    if (requestedMode_ != CaptureMode::Idle)
+                                        activeId = activeOpId_;
+                                    if (activeId != 0)
+                                        resetOperationStateLocked();
+                                }
+                                if (activeId != 0 && callbacks_.onOperationFailed)
+                                    callbacks_.onOperationFailed(activeId, "GXFP5130 FDT WAIT_UP arm failed: " + armErr);
+                            }
                         }
                     } else if (current) {
                         const std::shared_ptr<CaptureRequest> request = current;
@@ -718,9 +825,13 @@ void NTIDGxfp5130Sensor::workerLoop() {
                 }
 
                 if (events.fingerUp && fingerFlow == FingerFlow::WaitUp) {
-                    if (callbacks_.onFingerUp)
-                        callbacks_.onFingerUp();
-                    fingerFlow = FingerFlow::Idle;
+                    notifyFingerUpIfLatched();
+                    // Local only: return the session/FDT helper flow to Idle
+                    // after the touch ends without sending a device command.
+                    // A later operation re-arms WAIT_DOWN from scratch.
+                    if (session_)
+                        session_->disarmFingerDetection();
+                    resetFlow();
                 }
 
                 {
@@ -737,14 +848,20 @@ void NTIDGxfp5130Sensor::workerLoop() {
                             std::string armErr;
                             if (session_->armFingerDown(now, &armErr) == 0) {
                                 fingerFlow = FingerFlow::WaitDown;
+                                flowOpId = opId;
+                                flowMode = mode;
                             } else {
                                 logMsg("FDT WAIT_DOWN arm failed: %s", armErr.c_str());
                                 nextFlowRetryMs = now + 200;
                             }
+                        } else if (fingerFlow == FingerFlow::WaitDown &&
+                                   (flowOpId != opId || flowMode != mode)) {
+                            session_->disarmFingerDetection();
+                            resetFlow();
                         }
-                    } else if (fingerFlow == FingerFlow::WaitDown || fingerFlow == FingerFlow::Idle) {
+                    } else if (fingerFlow == FingerFlow::WaitDown) {
                         session_->disarmFingerDetection();
-                        fingerFlow = FingerFlow::Idle;
+                        resetFlow();
                     }
                 }
 
@@ -771,6 +888,8 @@ void NTIDGxfp5130Sensor::workerLoop() {
         }
     }
 
+    resetFlow();
+    notifyFingerUpIfLatched();
     if (current) {
         finishCaptureRequest(current, false, "GXFP5130 sensor is closing");
         current.reset();
@@ -780,6 +899,8 @@ void NTIDGxfp5130Sensor::workerLoop() {
         std::lock_guard<std::mutex> lock(stateMutex_);
         pending = pendingRequest_;
         pendingRequest_.reset();
+        if (activeRequest_ && activeRequest_ != current)
+            activeRequest_.reset();
     }
     finishCaptureRequest(pending, false, "GXFP5130 sensor is closing");
     workerEnrollOpId_ = 0;
@@ -1461,24 +1582,32 @@ void NTIDGxfp5130Sensor::prepareForSleep() {
     }
     logMsg("system will sleep: cleaning up GXFP5130 session (no reset)");
     stopWorkerLocked();
-    if (session_) {
-        session_->shutdown(true);
-        session_.reset();
-    }
+    uint64_t sleepOpId = 0;
+    CaptureMode sleepMode = CaptureMode::Idle;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        sleepOpId = activeOpId_;
+        sleepMode = requestedMode_;
         activated_ = false;
         sessionFailed_ = false;
         sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
         tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
         lastError_.clear();
         resetOperationStateLocked();
+        pendingRequest_.reset();
+        activeRequest_.reset();
         workerEnrollOpId_ = 0;
         pendingEnrollTemplate_ = gxfp5130::SigfmTemplateData {};
         workerMatchOpId_ = 0;
         workerGallery_.clear();
         workerAllowAdaptiveUpdate_ = false;
     }
+    if (session_) {
+        session_->shutdown(true);
+        session_.reset();
+    }
+    if (sleepOpId != 0 && sleepMode != CaptureMode::Idle && callbacks_.onOperationFailed)
+        callbacks_.onOperationFailed(sleepOpId, "GXFP5130 sensor is sleeping");
 }
 
 void NTIDGxfp5130Sensor::handleWake() {
