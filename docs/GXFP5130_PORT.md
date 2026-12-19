@@ -134,7 +134,9 @@ PSK server**:
   `goodix_milan`; `MACOSX_DEPLOYMENT_TARGET = 13.0`;
 - submodule `Dependencies/goodix53x5-libfprint`; `HEADER_SEARCH_PATHS` включают
   `matcher/milan/compat`;
-- OpenCV и SIGFM в проекте отсутствуют;
+- OpenCV и SIGFM в проекте отсутствуют; для GXFP5130 используется собственная
+  BSD-3-Clause реализация matcher без внешних зависимостей
+  (`matcher/gxfp5130/`), шаблоны не байт-совместимы с форматом libfprint/OpenCV;
 - `Tools/install_daemon.sh`:
   - ставит `/usr/local/libexec/ntidd`, `/usr/local/bin/ntidctl`,
     `/Library/LaunchDaemons/com.lzhoang2801.ntidd.plist`;
@@ -578,6 +580,32 @@ FDT (`flow/fdt.c`):
     линковки; при необходимости писать собственную реализацию по описанию
     алгоритма либо подключать как отдельную динамическую библиотеку с
     соблюдением LGPL-требований.
+- **Решение этапа 5**: выбрана собственная независимая реализация matcher
+  (`matcher/gxfp5130/gxfp5130_matcher.{hpp,cpp}`) под BSD-3-Clause, без
+  OpenCV, без линковки и без копирования кода LGPL-2.1/GPL-2.0 upstream.
+  Реализация следует описанному выше алгоритму и параметрам SIGFM:
+  - вход: `DecodedImage` 12-bit → 8-bit (`p/4095*255`), CLAHE-подобное
+    локальное выравнивание контраста (tiles `4×4`, `clipLimit = 2.0`,
+    билинейная интерполяция LUT), DoG scale-space (3 октавы, 6 гауссовых
+    слоёв, `sigma = 1.6`, 3 уровня DoG), ключевые точки с субпиксельной
+    ориентацией по 36-бинной гистограмме градиентов и 128-байтовым
+    дескриптором (`4×4` ячеек × 8 ориентаций, L2-нормировка, clamp 0.2);
+  - сопоставление: ratio test `0.85` по евклидовым расстояниям (kNN=2),
+    `min_match = 5`, уникальные пары точек, геометрическая согласованность
+    пар по длине (`length_match = 0.05`) и углу (`angle_tol_rad = 0.10`),
+    порог матча по умолчанию `40`; максимум 192 ключевых точки на кадр;
+  - шаблон: собственный формат с magic `GXFM` (LE `0x4D465847`), версией
+    `1`, размерами изображения, `enrolledSamples`, количеством samples и
+    CRC32 IEEE в хвосте; координаты/scale/angle хранятся как LE float,
+    дескрипторы — по 128 байт; лимиты: 32 sample, 256 keypoint/sample;
+    десериализация валидирует CRC, версию, размеры, конечность float,
+    диапазоны координат и точное совпадение длины; формат намеренно не
+    совместим с OpenCV/libfprint `SigfmImgInfo`;
+  - enrollment: 16 образцов (`enrollSamples` дескриптора GXFP5130),
+    quality-report с числом ключевых точек и покрытием 4×4 сетки; adapt
+    добавляет успешный probe к шаблону (максимум 8 adapted samples после
+    enrolled, поддержка считается только по enrolled-образцам с
+    `min_support = 1` и тем же порогом).
 
 ---
 
@@ -682,8 +710,8 @@ FDT (`flow/fdt.c`):
 | TLS | Текущий `NTIDTlsPskServer` не потоковый и не поддерживает фрагментацию/шифрование server app | расширить и покрыть тестами; проверить реальные TLS records от сенсора |
 | Команды | Таймауты `D4` расходятся (500 ms userspace vs 15000 µs kernel) | подтвердить на трассе; не выполнять reset/production без подтверждения |
 | Прошивка/PSK сенсора | `E0`, `BB010002` upload, `A1` reset могут изменить состояние | на ранних этапах только read-only (`A8`, `AE`, `82`/`A6` с осторожностью); recovery — только с планом восстановления |
-| OpenCV/SIGFM | Нет зависимости; лицензии LGPL-2.1 / GPL-2.0 upstream | решить: отдельная LGPL-библиотека/собственная реализация; проверить лицензионную совместимость |
-| Matcher | Текущий responder использует Milan-API; template store opaque | проверить абстракцию matcher в responder и формат шаблонов SIGFM |
+| OpenCV/SIGFM | Решено в этапе 5: собственная BSD-3-Clause реализация `matcher/gxfp5130` без OpenCV/LGPL, исходники upstream не копировались | проверить качество/score на реальных изображениях GXFP5130 и при необходимости откалибровать порог; формат шаблона не совместим с libfprint/OpenCV |
+| Matcher | GXFP5130 matcher и callbacks в `NTIDGxfp5130Sensor` реализованы; responder/store работают с opaque blob и изоляцией по `driverID`; 533C не затронут | live self-enroll/self-match, чужой палец, перезапуск daemon с шаблоном из store, adaptive/extend-enroll; обработка ошибок сессии в responder — этап 6 |
 | Kext/daemon ABI | Новый UserClient должен быть независим от ABI v2 | версионировать новый ABI, проверять в daemon |
 | Daemon gating | daemon выходит без ACM patch и не смотрит ACPI-сенсоры | расширить standby/discovery; проверить на целевой macOS 15.8.3 |
 | Установщик | `install_daemon.sh` ожидает USB presence и `psk_sha256=` | адаптировать probe/list/PSK-check для GXFP, сохранить совместимость 533C |
@@ -967,10 +995,9 @@ FDT (`flow/fdt.c`):
   получен (DPAPI blob требует Windows, актуальность cache не подтверждена).
   Live-проверка этапа 4 требует отдельного согласования и валидного PSK.
 - Открытые вопросы этапа 4: поведение/таймауты `D4` и chunked RX > `0xE00`
-  на реальном трафике, IRQ pin 75/PADCFG RMW, совместимость лицензий
-  LGPL-2.1/GPL-2.0 при переносе эталонного кода (решение по SIGFM/OpenCV —
-  этап 5), отсутствие matcher/`startEnroll`/`startMatch` и responder-
-  lifecycle для GXFP5130 (этап 5–6).
+  на реальном трафике, IRQ pin 75/PADCFG RMW; вопрос лицензий/matcher закрыт
+  в этапе 5 собственной реализацией (см. ниже); responder lifecycle для
+  GXFP5130 и установщик — этап 6.
 
 ### Этап 5 — SIGFM matcher и шаблоны
 
@@ -994,6 +1021,56 @@ FDT (`flow/fdt.c`):
   - чужой палец/NULL дают no-match;
   - шаблон сериализуется/восстанавливается после перезапуска daemon;
   - существующий 533C matcher не затронут.
+
+**Статус реализации этапа 5 (код и synthetic-тесты готовы; live-проверка не выполнялась):**
+
+- Matcher: `matcher/gxfp5130/gxfp5130_matcher.{hpp,cpp}` — независимая
+  BSD-3-Clause реализация без OpenCV/SIGFM-зависимостей (см. раздел 7):
+  CLAHE 4×4/2.0, DoG scale-space, 128-байтовые дескрипторы, ratio test 0.85
+  по евклидовым расстояниям, `min_match = 5`, `length_match = 0.05`,
+  `angle_tol_rad = 0.10`, порог `40`, лимит 192 keypoints/кадр.
+- Шаблон: собственный бинарный формат `GXFM` v1 (LE, dimensions,
+  `enrolledSamples`, samples/keypoints с LE float, 128B descriptors,
+  CRC32 IEEE, строгая валидация и лимиты 32 samples × 256 keypoints).
+  Формат не совместим с libfprint/OpenCV `SigfmImgInfo` и не смешивается с
+  Milan/533C благодаря `NTIDTemplateStore` (`driverID = gxfp5130`, opaque blob).
+- `NTIDGxfp5130Sensor` интеграция:
+  - `startEnroll`, `continueEnroll`, `startMatch` (декодирование gallery
+    blobs через `deserializeTemplate`), `startPresenceDetect`,
+    `cancelOperation` реализованы; `cancelOperation(0)` сбрасывает
+    операцию, manual `capture` во время операции отклоняется;
+  - worker после `activateComplete` вооружает FDT `WAIT_DOWN` только при
+    активной операции; `fingerDown` → `onFingerDown` → `requestCapture`
+    (кроме PresenceDetect) → `imageReady`/FPN-кадр → matcher →
+    `onCaptureFeedback`/`onEnrollProgress`/`onEnrollCompleted`/
+    `onEnrollFailed`/`onMatchResult`/`onNoMatch` → `armFingerUp` →
+    `fingerUp` → `onFingerUp` → повторное вооружение `WAIT_DOWN`, пока
+    операция активна; между операциями/при отмене используется локальный
+    `Session::disarmFingerDetection()` без отправки команд сенсору;
+  - enrollment target = `enrollSamples` дескриптора (16), progress
+    считается по принятым образцам; adapted samples (до 8) обновляются и
+    сериализуются для `extend-enroll`/adaptive update через существующий
+    responder callback без изменений Milan-части и 533C;
+  - при sleep/wake/close operation state и worker templates сбрасываются;
+    PSK/сессия cleanup-путь этапа 4 не изменён.
+- Тесты: добавлен `Tests/gxfp5130_matcher_tests.cpp` (synthetic geometry
+  scanline/rotation/ratio 0.8 pass/0.9 reject, 176×54 и 176×120 synthetic
+  fingerprint-like кадры, CLAHE low-contrast, shift, rot 10°/30°, wrong
+  finger seeds no-match, 16-sample enrollment, adaptive cap/rotation,
+  serialization roundtrip/determinism/magic/version/CRC/truncation/
+  corruption/limits, empty gallery/template, threshold override);
+  `gxfp5130_session_tests.cpp` дополнен проверкой `disarmFingerDetection`
+  (локальный, без отправки `FDT_MODE`/`FDT_DOWN`/`FDT_UP`).
+  `./Tools/run_tests.sh` — 6 бинарников зелёные; Debug и Release
+  `xcodebuild ... CODE_SIGNING_ALLOWED=NO` собираются.
+- **Не выполнялось live**: валидный PSK не получен, `0xD0`/`0x20`/`0xD2`/
+  `0x0E` и FDT down/up на реальном сенсоре не запускались; self-enroll/
+  match, чужой палец, сохранение/загрузка шаблона после перезапуска daemon,
+  sleep/wake и калибровка порога `40` на реальных кадрах GXFP5130 не
+  проверялись. Synthetic-тесты не заменяют проверку на сенсоре. Открытые
+  вопросы: производительность matcher на устройстве, поведение FDT
+  `WAIT_DOWN`/`WAIT_UP` при удержании пальца и отмене, обработка ошибок
+  сессии/отключения сенсора в responder (этап 6).
 
 ### Этап 6 — полная интеграция Touch ID, установщик и проверка системы
 
