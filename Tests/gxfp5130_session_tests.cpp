@@ -279,7 +279,7 @@ public:
 
     int receiveFrame(std::vector<uint8_t> &frame) override {
         if (rx.empty())
-            return -EBADMSG;
+            return emptyRxError;
         frame = std::move(rx.front());
         rx.pop_front();
         return 0;
@@ -338,6 +338,7 @@ public:
     bool uploadCalled {false};
     std::vector<uint8_t> uploadedCfg;
     int flushCount {0};
+    int emptyRxError {-EBADMSG};
     std::deque<std::vector<uint8_t>> rx;
     std::vector<SentMp> sentMp;
     std::vector<uint8_t> tlsOut;
@@ -547,6 +548,49 @@ void testPskParsingAndFile(std::string &tmpPathOut) {
         EXPECT_TRUE(memcmp(psk, raw, sizeof(raw)) == 0);
         chmod(tmpPathOut.c_str(), 0644);
         EXPECT_FALSE(gxfp5130::loadPskFile(tmpPathOut, psk, &err));
+        EXPECT_TRUE(err.find("0600") != std::string::npos);
+        chmod(tmpPathOut.c_str(), 0600);
+
+        const std::string linkPath = tmpPathOut + ".link";
+        unlink(linkPath.c_str());
+        EXPECT_TRUE(symlink(tmpPathOut.c_str(), linkPath.c_str()) == 0);
+        memset(psk, 0xAA, sizeof(psk));
+        EXPECT_FALSE(gxfp5130::loadPskFile(linkPath, psk, &err));
+        EXPECT_TRUE(err.find("symlink") != std::string::npos);
+        unlink(linkPath.c_str());
+
+        const std::string badHexPath = tmpPathOut + ".badhex";
+        unlink(badHexPath.c_str());
+        fd = ::open(badHexPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        EXPECT_TRUE(fd >= 0);
+        if (fd >= 0) {
+            std::string badHex(64, 'g');
+            EXPECT_EQ_U64(::write(fd, badHex.data(), badHex.size()), badHex.size());
+            ::close(fd);
+            chmod(badHexPath.c_str(), 0600);
+            EXPECT_FALSE(gxfp5130::loadPskFile(badHexPath, psk, &err));
+            EXPECT_TRUE(err.find("gggg") == std::string::npos);
+            unlink(badHexPath.c_str());
+        }
+
+        const std::string bigPath = tmpPathOut + ".big";
+        unlink(bigPath.c_str());
+        fd = ::open(bigPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        EXPECT_TRUE(fd >= 0);
+        if (fd >= 0) {
+            std::string big(513, '0');
+            EXPECT_EQ_U64(::write(fd, big.data(), big.size()), big.size());
+            ::close(fd);
+            chmod(bigPath.c_str(), 0600);
+            EXPECT_FALSE(gxfp5130::loadPskFile(bigPath, psk, &err));
+            unlink(bigPath.c_str());
+        }
+
+        const std::string dirPath = tmpPathOut + ".dir";
+        rmdir(dirPath.c_str());
+        EXPECT_TRUE(mkdir(dirPath.c_str(), 0700) == 0);
+        EXPECT_FALSE(gxfp5130::loadPskFile(dirPath, psk, &err));
+        rmdir(dirPath.c_str());
     }
 }
 
@@ -571,6 +615,37 @@ void testMilanlHelpers() {
     EXPECT_TRUE(gxfp5130::milanlBuildConfig(cfg, blob, &err));
     EXPECT_EQ_U64(blob.size(), gxfp5130::kMilanlCfgLen);
     EXPECT_TRUE(blob[0] == 0x30);
+
+    uint16_t sum = 0xA5A5U;
+    for (size_t i = 0; i < 0x6FU; i++)
+        sum = static_cast<uint16_t>(sum + static_cast<uint16_t>(blob[i * 2U] | (blob[i * 2U + 1U] << 8)));
+    sum = static_cast<uint16_t>(0U - sum);
+    EXPECT_EQ_U64(blob[0xDE], sum & 0xFFU);
+    EXPECT_EQ_U64(blob[0xDF], (sum >> 8) & 0xFFU);
+
+    auto findReg = [&blob](uint8_t section, uint16_t reg, uint16_t &valueOut) -> bool {
+        const size_t off = blob[1U + static_cast<size_t>(section) * 2U];
+        const size_t len = blob[2U + static_cast<size_t>(section) * 2U];
+        for (size_t i = 0; i + 4U <= len; i += 4U) {
+            const uint16_t r = static_cast<uint16_t>(blob[off + i] | (blob[off + i + 1U] << 8));
+            if (r == reg) {
+                valueOut = static_cast<uint16_t>(blob[off + i + 2U] | (blob[off + i + 3U] << 8));
+                return true;
+            }
+        }
+        return false;
+    };
+    uint16_t regVal = 0;
+    EXPECT_TRUE(findReg(0, 0x0220, regVal));
+    EXPECT_EQ_U64(regVal, cfg.dac);
+    EXPECT_TRUE(findReg(4, 0x005C, regVal));
+    EXPECT_EQ_U64(regVal, cfg.tcode);
+    EXPECT_TRUE(findReg(2, 0x0082, regVal));
+    EXPECT_EQ_U64((regVal >> 8) & 0xFFU, cfg.fdtDelta & 0xFFU);
+    EXPECT_TRUE(findReg(2, 0x0082, regVal));
+
+    cfg.hasDac = false;
+    EXPECT_FALSE(gxfp5130::milanlBuildConfig(cfg, blob, &err));
 }
 
 void testSessionFullFlow(std::string &unusedTmpPath) {
@@ -704,6 +779,62 @@ void testHandshakeTimeoutAndMilanlChip() {
     }
 }
 
+void testPumpAndShutdownWithoutCleanup() {
+    {
+        FakeTransport fake;
+        gxfp5130::Session session(fake);
+        const std::vector<uint8_t> psk = makePsk(0x77);
+        uint16_t chip = 0;
+        std::string err;
+        EXPECT_TRUE(session.open(psk.data(), 100, chip, &err) == 0);
+        EXPECT_TRUE(session.activate(100, &err) == 0);
+
+        gxfp5130::SessionEvents ev;
+        EXPECT_TRUE(session.pump(101, ev) == 0);
+        EXPECT_FALSE(ev.error);
+
+        // Delivering ClientHello through rx/pump produces a server flight.
+        std::vector<uint8_t> chBody {0x03, 0x03};
+        chBody.insert(chBody.end(), 32, 0x5A);
+        chBody.push_back(0x00);
+        appendBE16(chBody, 2);
+        chBody.push_back(0x00);
+        chBody.push_back(0xAE);
+        chBody.push_back(1);
+        chBody.push_back(0x00);
+        std::vector<uint8_t> chMsg;
+        appendHs(chMsg, kHsClientHello, chBody.data(), chBody.size());
+        std::vector<uint8_t> chRecord;
+        appendRecord(chRecord, kRecHandshake, 0x03, 0x01, chMsg.data(), chMsg.size());
+        fake.tlsOut.clear();
+        fake.rx.push_back(wrapMpTls(chRecord));
+        EXPECT_TRUE(session.pump(102, ev) == 0);
+        EXPECT_FALSE(ev.error);
+        EXPECT_TRUE(fake.tlsOut.size() > 0);
+        EXPECT_TRUE(session.tlsPhase() == gxfp5130::TlsPhase::Connecting);
+
+        // Non-frame transport errors fail the session immediately.
+        fake.emptyRxError = -EIO;
+        EXPECT_TRUE(session.pump(103, ev) == -EIO);
+        EXPECT_TRUE(ev.error);
+        EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Failed);
+    }
+    {
+        FakeTransport fake;
+        gxfp5130::Session session(fake);
+        const std::vector<uint8_t> psk = makePsk(0x78);
+        uint16_t chip = 0;
+        std::string err;
+        EXPECT_TRUE(session.open(psk.data(), 200, chip, &err) == 0);
+        EXPECT_TRUE(fake.ackCmds.empty());
+        session.shutdown(false);
+        EXPECT_TRUE(fake.ackCmds.empty());
+        EXPECT_FALSE(fake.hasAckCmd(gxfp5130::kCmdNotifyPowerState));
+        EXPECT_FALSE(fake.hasAckCmd(gxfp5130::kCmdSleepCleanup));
+        EXPECT_TRUE(session.mode() == gxfp5130::SessionMode::Closed);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -712,6 +843,7 @@ int main() {
     testMilanlHelpers();
     testSessionFullFlow(tmpPath);
     testHandshakeTimeoutAndMilanlChip();
+    testPumpAndShutdownWithoutCleanup();
     if (!tmpPath.empty())
         unlink(tmpPath.c_str());
     if (gFailures != 0) {
