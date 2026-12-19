@@ -9,18 +9,27 @@
 #define NTID_SENSOR_GXFP5130_HPP
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../core/ntid_gxfp_client.hpp"
 #include "../ntid_sensor.hpp"
 
+namespace gxfp5130 {
+class Session;
+}
+
+class NTIDGxfpTransport;
+
 class NTIDGxfp5130Sensor final : public INTIDSensorDriver {
 public:
     static const NTIDSensorDescriptor &staticDescriptor();
 
-    NTIDGxfp5130Sensor() = default;
+    NTIDGxfp5130Sensor();
     ~NTIDGxfp5130Sensor() override;
 
     const NTIDSensorDescriptor &descriptor() const override { return staticDescriptor(); }
@@ -52,6 +61,7 @@ public:
     void handleWake() override;
 
     bool handleControlCommand(const std::string &cmd, const std::string &arg, std::string &replyOut) override;
+    void setDriverOptions(const NTIDSensorInitOptions &options) override { options_ = options; }
 
     bool probeHardwareSummary(std::string &summaryOut, std::string *errorOut = nullptr) const override;
     bool runStandaloneTool(const std::string &tool,
@@ -60,12 +70,50 @@ public:
                            std::string *errorOut = nullptr) const override;
 
 private:
+    struct CaptureRequest {
+        std::string path;
+        bool done {false};
+        bool ok {false};
+        bool cancelled {false};
+        std::string message;
+    };
+
+    void workerLoop();
+    void finishCaptureRequest(const std::shared_ptr<CaptureRequest> &request, bool ok, const std::string &message);
+    void clearActiveRequest(const std::shared_ptr<CaptureRequest> &request);
+    void stopWorkerLocked();
+    void logMsg(const char *fmt, ...) const __attribute__((format(printf, 2, 3)));
+    bool captureWithFreshSession(const std::string &outputPath,
+                                 const std::string &pskPath,
+                                 std::string &outputOut,
+                                 std::string *errorOut) const;
+
     NTIDSensorInitOptions options_ {};
     NTIDSensorCallbacks callbacks_ {};
     std::unique_ptr<NTIDGxfpClient> client_;
+    std::unique_ptr<NTIDGxfpTransport> transport_;
+    std::unique_ptr<gxfp5130::Session> session_;
     NTIDGxfpInfoOut info_ {};
     bool haveInfo_ {false};
+    bool pskLoaded_ {false};
+    std::string pskSource_;
+    std::string pskPath_;
+    uint16_t chipId_ {0};
     std::atomic<bool> open_ {false};
+
+    std::mutex lifecycleMutex_;
+    mutable std::mutex stateMutex_;
+    std::condition_variable stateCv_;
+    std::thread worker_;
+    std::atomic<bool> stopWorker_ {false};
+    bool sleeping_ {false};
+    bool activated_ {false};
+    bool sessionFailed_ {false};
+    int sessionMode_ {0};
+    int tlsPhase_ {0};
+    std::string lastError_;
+    std::shared_ptr<CaptureRequest> pendingRequest_;
+    std::shared_ptr<CaptureRequest> activeRequest_;
 };
 
 #endif

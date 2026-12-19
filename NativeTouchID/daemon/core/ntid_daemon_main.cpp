@@ -531,6 +531,8 @@ int main(int argc, char *argv[]) {
     if (!toolName.empty()) {
         std::string output, err;
         auto drv = selectStandaloneSensor(sensorChoice, &err);
+        if (drv)
+            drv->setDriverOptions(sensorOpts);
         if (!drv || !drv->runStandaloneTool(toolName, toolArg, output, &err)) {
             fprintf(stderr, "[ntid:error] tool '%s' failed: %s\n", toolName.c_str(), err.c_str());
             return 1;

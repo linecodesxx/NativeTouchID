@@ -13,8 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
 
 #include "../../transport/ntid_gxfp_transport.hpp"
+#include "gxfp5130_image.hpp"
+#include "gxfp5130_psk.hpp"
+#include "gxfp5130_session.hpp"
 
 static bool failWith(std::string *errorOut, const std::string &message) {
     if (errorOut)
@@ -129,6 +136,122 @@ static bool parseU32(const std::string &text, uint32_t &out, std::string *errorO
     return true;
 }
 
+static void secureZero(void *ptr, size_t length) {
+    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
+    while (length--)
+        *p++ = 0;
+}
+
+static int64_t monotonicNowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static bool pathHasRawSuffix(const std::string &path) {
+    if (path.size() < 4U)
+        return false;
+    std::string tail = path.substr(path.size() - 4U);
+    for (char &ch : tail)
+        ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    return tail == ".raw";
+}
+
+static bool writeDecodedImageFile(const std::string &path,
+                                  const gxfp5130::DecodedImage &image,
+                                  std::string &formatOut,
+                                  std::string *errorOut) {
+    if (path.empty())
+        return failWith(errorOut, "capture requires an explicit output path");
+    if (!image.valid())
+        return failWith(errorOut, "refusing to write an invalid decoded image");
+
+    const bool raw = pathHasRawSuffix(path);
+    formatOut = raw ? "raw16le" : "pgm16";
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f)
+        return failWith(errorOut, "unable to open output image '" + path + "' (" + strerror(errno) + ")");
+
+    bool ok = true;
+    if (raw) {
+        std::vector<uint8_t> bytes;
+        bytes.reserve(image.pixels.size() * 2U);
+        for (uint16_t value : image.pixels) {
+            bytes.push_back(static_cast<uint8_t>(value & 0xFFU));
+            bytes.push_back(static_cast<uint8_t>((value >> 8) & 0xFFU));
+        }
+        if (fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size())
+            ok = false;
+    } else {
+        if (fprintf(f, "P5\n%d %d\n4095\n", image.cols, image.rows) < 0) {
+            ok = false;
+        } else {
+            std::vector<uint8_t> bytes(image.pixels.size() * 2U);
+            for (size_t i = 0; i < image.pixels.size(); i++) {
+                bytes[i * 2U] = static_cast<uint8_t>((image.pixels[i] >> 8) & 0xFFU);
+                bytes[i * 2U + 1U] = static_cast<uint8_t>(image.pixels[i] & 0xFFU);
+            }
+            if (fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size())
+                ok = false;
+        }
+    }
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok) {
+        unlink(path.c_str());
+        return failWith(errorOut, "failed to write output image '" + path + "'");
+    }
+    return true;
+}
+
+static std::string resolvePskPath(const NTIDSensorInitOptions &options) {
+    const std::string configured = options.driverOption("psk-file");
+    return configured.empty() ? std::string(gxfp5130::kDefaultPskFilePath) : configured;
+}
+
+static std::string tlsPhaseText(gxfp5130::TlsPhase phase) {
+    switch (phase) {
+    case gxfp5130::TlsPhase::Init:
+        return "init";
+    case gxfp5130::TlsPhase::Connecting:
+        return "connecting";
+    case gxfp5130::TlsPhase::Connected:
+        return "connected";
+    case gxfp5130::TlsPhase::Capturing:
+        return "capturing";
+    case gxfp5130::TlsPhase::Done:
+        return "done";
+    case gxfp5130::TlsPhase::Error:
+        return "error";
+    }
+    return "unknown";
+}
+
+static std::string sessionModeText(gxfp5130::SessionMode mode) {
+    switch (mode) {
+    case gxfp5130::SessionMode::Closed:
+        return "closed";
+    case gxfp5130::SessionMode::Ready:
+        return "ready";
+    case gxfp5130::SessionMode::ActivatingTls:
+        return "activating_tls";
+    case gxfp5130::SessionMode::ActivatingWaitUp:
+        return "activating_wait_up";
+    case gxfp5130::SessionMode::ActivatingDarkCapture:
+        return "activating_dark_capture";
+    case gxfp5130::SessionMode::Idle:
+        return "idle";
+    case gxfp5130::SessionMode::WaitFingerDown:
+        return "wait_finger_down";
+    case gxfp5130::SessionMode::Capturing:
+        return "capturing";
+    case gxfp5130::SessionMode::WaitFingerUp:
+        return "wait_finger_up";
+    case gxfp5130::SessionMode::Failed:
+        return "failed";
+    }
+    return "unknown";
+}
+
 const NTIDSensorDescriptor &NTIDGxfp5130Sensor::staticDescriptor() {
     static const NTIDSensorDescriptor kDesc {"gxfp5130",
                                              "Goodix GXFP5130 ACPI/eSPI Fingerprint Sensor",
@@ -140,6 +263,8 @@ const NTIDSensorDescriptor &NTIDGxfp5130Sensor::staticDescriptor() {
                                              NTID_GXFP_SERVICE_NAME};
     return kDesc;
 }
+
+NTIDGxfp5130Sensor::NTIDGxfp5130Sensor() = default;
 
 NTIDGxfp5130Sensor::~NTIDGxfp5130Sensor() { close(); }
 
@@ -170,9 +295,26 @@ bool NTIDGxfp5130Sensor::probe(std::string *detailOut) const {
     return true;
 }
 
+void NTIDGxfp5130Sensor::logMsg(const char *fmt, ...) const {
+    if (!options_.verbose)
+        return;
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    const std::string msg = std::string("[gxfp5130] ") + buf + "\n";
+    if (callbacks_.onLog)
+        callbacks_.onLog(msg);
+    else
+        fputs(msg.c_str(), stderr);
+}
+
 bool NTIDGxfp5130Sensor::open(const NTIDSensorInitOptions &options,
                               const NTIDSensorCallbacks &callbacks,
                               std::string *errorOut) {
+    close();
+    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
     if (open_.load())
         return true;
 
@@ -185,24 +327,107 @@ bool NTIDGxfp5130Sensor::open(const NTIDSensorInitOptions &options,
     if (ret != kIOReturnSuccess)
         return failWith(errorOut, "GXFP5130 getInfo failed (" + formatIoReturn(ret) + ")");
 
+    const std::string pskPath = resolvePskPath(options);
+    uint8_t psk[gxfp5130::kPskLen] {};
+    std::string pskErr;
+    if (!gxfp5130::loadPskFile(pskPath, psk, &pskErr)) {
+        secureZero(psk, sizeof(psk));
+        return failWith(errorOut, "GXFP5130 PSK unavailable from '" + pskPath + "': " + pskErr);
+    }
+
+    auto transport = std::make_unique<NTIDGxfpTransport>(*client);
+    auto session = std::make_unique<gxfp5130::Session>(*transport);
+    uint16_t chipId = 0;
+    std::string sessionErr;
+    int rc = session->open(psk, monotonicNowMs(), chipId, &sessionErr);
+    secureZero(psk, sizeof(psk));
+    if (rc != 0) {
+        session->shutdown(false);
+        return failWith(errorOut, "GXFP5130 session open failed: " + sessionErr);
+    }
+    rc = session->activate(monotonicNowMs(), &sessionErr);
+    if (rc != 0) {
+        session->shutdown(true);
+        return failWith(errorOut, "GXFP5130 activation failed: " + sessionErr);
+    }
+
     options_ = options;
     callbacks_ = callbacks;
-    info_ = info;
-    haveInfo_ = true;
     client_ = std::move(client);
+    transport_ = std::move(transport);
+    session_ = std::move(session);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        info_ = info;
+        haveInfo_ = true;
+        pskPath_ = pskPath;
+        pskSource_ = pskPath;
+        pskLoaded_ = true;
+        chipId_ = chipId;
+        sleeping_ = false;
+        activated_ = false;
+        sessionFailed_ = false;
+        sessionMode_ = static_cast<int>(session_->mode());
+        tlsPhase_ = static_cast<int>(session_->tlsPhase());
+        lastError_.clear();
+        pendingRequest_.reset();
+        activeRequest_.reset();
+    }
+    stopWorker_.store(false);
     open_.store(true);
+    worker_ = std::thread(&NTIDGxfp5130Sensor::workerLoop, this);
+    logMsg("opened chip=0x%04x psk_source=%s", chipId, pskPath.c_str());
     return true;
 }
 
 void NTIDGxfp5130Sensor::close() {
-    if (!open_.exchange(false))
+    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    if (!open_.exchange(false)) {
+        // Even if never marked open, release any partial resources defensively.
+        if (session_) {
+            session_->shutdown(true);
+            session_.reset();
+        }
+        transport_.reset();
+        if (client_) {
+            client_->close();
+            client_.reset();
+        }
         return;
+    }
+
+    stopWorkerLocked();
+    if (session_) {
+        session_->shutdown(true);
+        session_.reset();
+    }
+    transport_.reset();
     if (client_) {
         client_->close();
         client_.reset();
     }
-    haveInfo_ = false;
-    memset(&info_, 0, sizeof(info_));
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        haveInfo_ = false;
+        memset(&info_, 0, sizeof(info_));
+        pskLoaded_ = false;
+        pskSource_.clear();
+        pskPath_.clear();
+        chipId_ = 0;
+        sleeping_ = false;
+        activated_ = false;
+        sessionFailed_ = false;
+        sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
+        tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
+        lastError_.clear();
+    }
+}
+
+void NTIDGxfp5130Sensor::stopWorkerLocked() {
+    stopWorker_.store(true);
+    stateCv_.notify_all();
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id())
+        worker_.join();
 }
 
 std::string NTIDGxfp5130Sensor::serialNumber() const {
@@ -212,20 +437,342 @@ std::string NTIDGxfp5130Sensor::serialNumber() const {
 std::string NTIDGxfp5130Sensor::statusSummary() const {
     if (!open_.load())
         return "gxfp5130:closed";
-    if (!haveInfo_)
-        return "gxfp5130:open";
 
-    char buf[256];
+    bool sleeping = false;
+    bool activated = false;
+    bool failed = false;
+    bool haveInfo = false;
+    int mode = 0;
+    int tls = 0;
+    uint16_t chipId = 0;
+    NTIDGxfpInfoOut info {};
+    std::string lastErr;
+    std::string pskSource;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        sleeping = sleeping_;
+        activated = activated_;
+        failed = sessionFailed_;
+        haveInfo = haveInfo_;
+        mode = sessionMode_;
+        tls = tlsPhase_;
+        lastErr = lastError_;
+        pskSource = pskSource_;
+        chipId = chipId_;
+        info = info_;
+    }
+    const char *state = sleeping ? "sleeping" : (failed ? "failed" : (activated ? "ready" : "activating"));
+    char buf[512];
     snprintf(buf,
              sizeof(buf),
-             "gxfp5130:open provider=%s hid=%s mailbox=0x%08x/0x%x flags=0x%x gpio=%s",
-             info_.providerName[0] ? info_.providerName : "?",
-             info_.providerHid[0] ? info_.providerHid : "?",
-             info_.mailboxPhysical,
-             info_.mailboxSize,
-             info_.flags,
-             (info_.flags & kNTIDGxfpInfoGpioReady) ? "ready" : "not-ready");
-    return buf;
+             "gxfp5130:%s chip_id=0x%04x psk_source=%s tls=%s mode=%s",
+             state,
+             chipId,
+             pskSource.empty() ? "none" : pskSource.c_str(),
+             tlsPhaseText(static_cast<gxfp5130::TlsPhase>(tls)).c_str(),
+             sessionModeText(static_cast<gxfp5130::SessionMode>(mode)).c_str());
+    std::string out = buf;
+    if (haveInfo) {
+        char infoBuf[128];
+        snprintf(infoBuf,
+                 sizeof(infoBuf),
+                 " gpio=%s flags=0x%x",
+                 (info.flags & kNTIDGxfpInfoGpioReady) ? "ready" : "not-ready",
+                 info.flags);
+        out += infoBuf;
+    }
+    if (!lastErr.empty())
+        out += " last_error=\"" + lastErr + "\"";
+    return out;
+}
+
+namespace {
+
+struct SessionCleanupGuard {
+    gxfp5130::Session &session;
+    ~SessionCleanupGuard() { session.shutdown(true); }
+};
+
+} // namespace
+
+void NTIDGxfp5130Sensor::finishCaptureRequest(const std::shared_ptr<CaptureRequest> &request,
+                                              bool ok,
+                                              const std::string &message) {
+    if (!request)
+        return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (activeRequest_ == request)
+            activeRequest_.reset();
+        if (!request->done) {
+            request->ok = ok;
+            request->message = message;
+            request->done = true;
+            notify = true;
+        }
+    }
+    if (notify)
+        stateCv_.notify_all();
+}
+
+void NTIDGxfp5130Sensor::clearActiveRequest(const std::shared_ptr<CaptureRequest> &request) {
+    if (!request)
+        return;
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (activeRequest_ == request)
+        activeRequest_.reset();
+}
+
+void NTIDGxfp5130Sensor::workerLoop() {
+    std::shared_ptr<CaptureRequest> current;
+    bool captureStarted = false;
+
+    for (;;) {
+        if (stopWorker_.load())
+            break;
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (!current && pendingRequest_) {
+                current = pendingRequest_;
+                pendingRequest_.reset();
+                activeRequest_ = current;
+                captureStarted = false;
+            }
+            if (current && current->cancelled && !captureStarted) {
+                if (activeRequest_ == current)
+                    activeRequest_.reset();
+                current.reset();
+            }
+        }
+
+        gxfp5130::SessionEvents events {};
+        int rc = 0;
+        const int64_t now = monotonicNowMs();
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            failed = sessionFailed_;
+        }
+        if (session_ && !failed) {
+            rc = session_->pump(now, events);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                sessionMode_ = static_cast<int>(session_->mode());
+                tlsPhase_ = static_cast<int>(session_->tlsPhase());
+            }
+            if (rc != 0 || events.error) {
+                std::string message = events.errorMessage;
+                if (message.empty()) {
+                    if (rc != 0)
+                        message = strerror(rc < 0 ? -rc : rc);
+                    else
+                        message = "GXFP5130 session error";
+                }
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    sessionFailed_ = true;
+                    lastError_ = message;
+                    if (session_)
+                        sessionMode_ = static_cast<int>(session_->mode());
+                }
+                logMsg("session failed: %s", message.c_str());
+                if (current) {
+                    finishCaptureRequest(current, false, "GXFP5130 session failed: " + message);
+                    current.reset();
+                    captureStarted = false;
+                }
+                std::shared_ptr<CaptureRequest> pending;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    pending = pendingRequest_;
+                    pendingRequest_.reset();
+                }
+                finishCaptureRequest(pending, false, "GXFP5130 session failed: " + message);
+            } else {
+                if (events.activateComplete) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        activated_ = true;
+                    }
+                    const gxfp5130::ImageDarkFrame &dark = session_->darkFrame();
+                    logMsg("activation complete: dark_frame=%dx%d", dark.rows, dark.cols);
+                }
+                if (events.imageReady) {
+                    gxfp5130::DecodedImage image;
+                    const bool gotImage = session_->takeImage(image);
+                    if (current) {
+                        const std::shared_ptr<CaptureRequest> request = current;
+                        current.reset();
+                        captureStarted = false;
+                        if (request->cancelled) {
+                            clearActiveRequest(request);
+                        } else if (!gotImage) {
+                            finishCaptureRequest(request, false, "capture completed without a decoded image");
+                        } else {
+                            std::string format;
+                            std::string writeErr;
+                            if (!writeDecodedImageFile(request->path, image, format, &writeErr)) {
+                                finishCaptureRequest(request, false, writeErr);
+                            } else {
+                                char msg[512];
+                                snprintf(msg,
+                                         sizeof(msg),
+                                         "wrote=%s format=%s rows=%d cols=%d",
+                                         request->path.c_str(),
+                                         format.c_str(),
+                                         image.rows,
+                                         image.cols);
+                                finishCaptureRequest(request, true, msg);
+                            }
+                        }
+                    }
+                }
+
+                bool isActivated = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    isActivated = activated_;
+                }
+                if (current && !captureStarted && isActivated && !current->cancelled && session_ &&
+                    session_->mode() == gxfp5130::SessionMode::Idle) {
+                    std::string requestErr;
+                    const int reqRc = session_->requestCapture(now, &requestErr);
+                    if (reqRc != 0) {
+                        finishCaptureRequest(current, false, "capture request failed: " + requestErr);
+                        current.reset();
+                        captureStarted = false;
+                    } else {
+                        captureStarted = true;
+                    }
+                }
+            }
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(stateMutex_);
+            stateCv_.wait_for(lock, std::chrono::milliseconds(10), [this]() {
+                return stopWorker_.load() || pendingRequest_ != nullptr;
+            });
+        }
+    }
+
+    if (current) {
+        finishCaptureRequest(current, false, "GXFP5130 sensor is closing");
+        current.reset();
+    }
+    std::shared_ptr<CaptureRequest> pending;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        pending = pendingRequest_;
+        pendingRequest_.reset();
+    }
+    finishCaptureRequest(pending, false, "GXFP5130 sensor is closing");
+}
+
+bool NTIDGxfp5130Sensor::captureWithFreshSession(const std::string &outputPath,
+                                                 const std::string &pskPath,
+                                                 std::string &outputOut,
+                                                 std::string *errorOut) const {
+    if (outputPath.empty())
+        return failWith(errorOut, "GXFP5130 capture requires an explicit output path");
+
+    const std::string resolvedPskPath = pskPath.empty() ? resolvePskPath(options_) : pskPath;
+    uint8_t psk[gxfp5130::kPskLen] {};
+    std::string pskErr;
+    if (!gxfp5130::loadPskFile(resolvedPskPath, psk, &pskErr)) {
+        secureZero(psk, sizeof(psk));
+        return failWith(errorOut, "GXFP5130 PSK unavailable from '" + resolvedPskPath + "': " + pskErr);
+    }
+
+    NTIDGxfpClient client;
+    if (!openClient(client, errorOut)) {
+        secureZero(psk, sizeof(psk));
+        return false;
+    }
+
+    NTIDGxfpTransport transport(client);
+    gxfp5130::Session session(transport);
+    SessionCleanupGuard cleanup {session};
+
+    uint16_t chipId = 0;
+    std::string err;
+    int rc = session.open(psk, monotonicNowMs(), chipId, &err);
+    secureZero(psk, sizeof(psk));
+    if (rc != 0)
+        return failWith(errorOut, "GXFP5130 session open failed: " + err);
+
+    rc = session.activate(monotonicNowMs(), &err);
+    if (rc != 0)
+        return failWith(errorOut, "GXFP5130 activation failed: " + err);
+
+    constexpr int64_t kActivationDeadlineMs = 40000;
+    constexpr int64_t kCaptureDeadlineMs = 25000;
+    const int64_t activationDeadline = monotonicNowMs() + kActivationDeadlineMs;
+    bool activated = false;
+    while (monotonicNowMs() < activationDeadline) {
+        gxfp5130::SessionEvents events {};
+        rc = session.pump(monotonicNowMs(), events);
+        if (rc != 0 || events.error) {
+            std::string message = events.errorMessage;
+            if (message.empty())
+                message = (rc != 0) ? strerror(rc < 0 ? -rc : rc) : "unknown error";
+            return failWith(errorOut, "GXFP5130 activation failed: " + message);
+        }
+        if (events.activateComplete) {
+            activated = true;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!activated)
+        return failWith(errorOut, "GXFP5130 activation timed out waiting for TLS handshake and dark capture");
+
+    const int64_t now = monotonicNowMs();
+    rc = session.requestCapture(now, &err);
+    if (rc != 0)
+        return failWith(errorOut, "GXFP5130 capture request failed: " + err);
+
+    const int64_t captureDeadline = monotonicNowMs() + kCaptureDeadlineMs;
+    gxfp5130::DecodedImage image;
+    bool gotImage = false;
+    while (monotonicNowMs() < captureDeadline) {
+        gxfp5130::SessionEvents events {};
+        rc = session.pump(monotonicNowMs(), events);
+        if (rc != 0 || events.error) {
+            std::string message = events.errorMessage;
+            if (message.empty())
+                message = (rc != 0) ? strerror(rc < 0 ? -rc : rc) : "unknown error";
+            return failWith(errorOut, "GXFP5130 capture failed: " + message);
+        }
+        if (events.imageReady) {
+            if (!session.takeImage(image))
+                return failWith(errorOut, "GXFP5130 capture finished without a decoded image");
+            gotImage = true;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!gotImage)
+        return failWith(errorOut, "GXFP5130 capture timed out waiting for encrypted image data");
+
+    std::string format;
+    if (!writeDecodedImageFile(outputPath, image, format, errorOut))
+        return false;
+
+    char buf[512];
+    snprintf(buf,
+             sizeof(buf),
+             "wrote=%s format=%s rows=%d cols=%d chip_id=0x%04x psk_source=%s",
+             outputPath.c_str(),
+             format.c_str(),
+             image.rows,
+             image.cols,
+             chipId,
+             resolvedPskPath.c_str());
+    outputOut = buf;
+    return true;
 }
 
 bool NTIDGxfp5130Sensor::probeHardwareSummary(std::string &summaryOut, std::string *errorOut) const {
@@ -542,6 +1089,12 @@ bool NTIDGxfp5130Sensor::runStandaloneTool(const std::string &tool,
         return true;
     }
 
+    if (tool == "capture" || tool == "capture-pgm") {
+        if (arg.empty())
+            return failWith(errorOut, tool + " requires an explicit output path (PGM or .raw)");
+        return captureWithFreshSession(arg, std::string(), outputOut, errorOut);
+    }
+
     return INTIDSensorDriver::runStandaloneTool(tool, arg, outputOut, errorOut);
 }
 
@@ -580,17 +1133,195 @@ bool NTIDGxfp5130Sensor::startPresenceDetect(uint64_t opId, std::string *errorOu
 
 void NTIDGxfp5130Sensor::cancelOperation(uint64_t opId) { (void)opId; }
 
-void NTIDGxfp5130Sensor::prepareForSleep() {}
+void NTIDGxfp5130Sensor::prepareForSleep() {
+    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    if (!open_.load())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (sleeping_)
+            return;
+        sleeping_ = true;
+    }
+    logMsg("system will sleep: cleaning up GXFP5130 session (no reset)");
+    stopWorkerLocked();
+    if (session_) {
+        session_->shutdown(true);
+        session_.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        activated_ = false;
+        sessionFailed_ = false;
+        sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
+        tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
+        lastError_.clear();
+    }
+}
 
-void NTIDGxfp5130Sensor::handleWake() {}
+void NTIDGxfp5130Sensor::handleWake() {
+    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    if (!open_.load())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!sleeping_)
+            return;
+        sleeping_ = false;
+    }
+    logMsg("system powered on: reinitializing GXFP5130 session");
+
+    auto markWakeFailed = [this](const std::string &message) {
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            sessionFailed_ = true;
+            lastError_ = message;
+            sessionMode_ = static_cast<int>(gxfp5130::SessionMode::Closed);
+            tlsPhase_ = static_cast<int>(gxfp5130::TlsPhase::Init);
+        }
+        logMsg("wake recovery failed: %s", message.c_str());
+    };
+
+    if (!client_ || !client_->isOpen() || !transport_) {
+        markWakeFailed("GXFP5130 transport is not available after wake");
+        return;
+    }
+
+    const std::string pskPath = pskPath_.empty() ? resolvePskPath(options_) : pskPath_;
+    uint8_t psk[gxfp5130::kPskLen] {};
+    std::string pskErr;
+    if (!gxfp5130::loadPskFile(pskPath, psk, &pskErr)) {
+        secureZero(psk, sizeof(psk));
+        markWakeFailed("GXFP5130 PSK unavailable from '" + pskPath + "': " + pskErr);
+        return;
+    }
+
+    auto session = std::make_unique<gxfp5130::Session>(*transport_);
+    uint16_t chipId = 0;
+    std::string err;
+    int rc = session->open(psk, monotonicNowMs(), chipId, &err);
+    secureZero(psk, sizeof(psk));
+    if (rc != 0) {
+        session->shutdown(false);
+        markWakeFailed("GXFP5130 wake session open failed: " + err);
+        return;
+    }
+    rc = session->activate(monotonicNowMs(), &err);
+    if (rc != 0) {
+        session->shutdown(true);
+        markWakeFailed("GXFP5130 wake activation failed: " + err);
+        return;
+    }
+
+    session_ = std::move(session);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        pskPath_ = pskPath;
+        pskSource_ = pskPath;
+        pskLoaded_ = true;
+        chipId_ = chipId;
+        activated_ = false;
+        sessionFailed_ = false;
+        sessionMode_ = static_cast<int>(session_->mode());
+        tlsPhase_ = static_cast<int>(session_->tlsPhase());
+        lastError_.clear();
+    }
+    stopWorker_.store(false);
+    worker_ = std::thread(&NTIDGxfp5130Sensor::workerLoop, this);
+}
 
 bool NTIDGxfp5130Sensor::handleControlCommand(const std::string &cmd,
                                               const std::string &arg,
                                               std::string &replyOut) {
-    (void)arg;
     if (cmd == "info") {
         replyOut = statusSummary() + "\n";
         return true;
     }
+
+    if (cmd == "psk-info") {
+        std::string pskSource;
+        std::string lastErr;
+        bool pskLoaded = false;
+        bool sleeping = false;
+        bool failed = false;
+        int tls = 0;
+        uint16_t chipId = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            pskSource = pskSource_;
+            lastErr = lastError_;
+            pskLoaded = pskLoaded_;
+            sleeping = sleeping_;
+            failed = sessionFailed_;
+            tls = tlsPhase_;
+            chipId = chipId_;
+        }
+        char buf[384];
+        snprintf(buf,
+                 sizeof(buf),
+                 "sensor=gxfp5130 psk_source=%s psk_loaded=%u chip_id=0x%04x sleeping=%u failed=%u tls=%s\n",
+                 pskSource.empty() ? "none" : pskSource.c_str(),
+                 pskLoaded ? 1U : 0U,
+                 chipId,
+                 sleeping ? 1U : 0U,
+                 failed ? 1U : 0U,
+                 tlsPhaseText(static_cast<gxfp5130::TlsPhase>(tls)).c_str());
+        replyOut = buf;
+        if (!lastErr.empty())
+            replyOut += "last_error=" + lastErr + "\n";
+        return true;
+    }
+
+    if (cmd == "capture" || cmd == "capture-pgm") {
+        if (arg.empty()) {
+            replyOut = "error: capture requires an explicit output path (PGM or .raw)\n";
+            return true;
+        }
+        if (!open_.load()) {
+            replyOut = "error: GXFP5130 sensor is not open\n";
+            return true;
+        }
+        auto request = std::make_shared<CaptureRequest>();
+        request->path = arg;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (sleeping_) {
+                replyOut = "error: GXFP5130 sensor is sleeping\n";
+                return true;
+            }
+            if (sessionFailed_) {
+                replyOut = "error: GXFP5130 session failed: " + lastError_ + "\n";
+                return true;
+            }
+            if (stopWorker_.load()) {
+                replyOut = "error: GXFP5130 sensor worker is not running\n";
+                return true;
+            }
+            if (pendingRequest_ || (activeRequest_ && !activeRequest_->done)) {
+                replyOut = "error: GXFP5130 capture already in progress\n";
+                return true;
+            }
+            pendingRequest_ = request;
+        }
+        stateCv_.notify_all();
+
+        std::unique_lock<std::mutex> lock(stateMutex_);
+        constexpr auto kRequestWait = std::chrono::seconds(45);
+        const bool completed = stateCv_.wait_for(lock, kRequestWait, [&request]() { return request->done; });
+        if (!completed && !request->done) {
+            request->cancelled = true;
+            request->ok = false;
+            request->message = "capture request timed out waiting for the sensor";
+            request->done = true;
+            if (pendingRequest_ == request)
+                pendingRequest_.reset();
+        }
+        const bool ok = request->ok;
+        const std::string message = request->message;
+        lock.unlock();
+        replyOut = (ok ? "ok: " : "error: ") + message + "\n";
+        return true;
+    }
+
     return false;
 }

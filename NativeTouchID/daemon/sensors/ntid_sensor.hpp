@@ -126,6 +126,10 @@ public:
         return false;
     }
 
+    // Allows CLI standalone tools to honor the same --opt driver options as
+    // daemon-mode open() without requiring a hardware session first.
+    virtual void setDriverOptions(const NTIDSensorInitOptions &options) { (void)options; }
+
     virtual bool probeHardwareSummary(std::string &summaryOut, std::string *errorOut = nullptr) const {
         if (!probe(&summaryOut)) {
             if (errorOut)
