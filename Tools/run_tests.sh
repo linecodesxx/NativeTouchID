@@ -40,8 +40,14 @@ mkdir -p "${OUT_DIR}"
     -framework Security \
     -o "${OUT_DIR}/gxfp5130_session_tests"
 
+/usr/bin/clang++ -std=c++17 -O2 -Wall -Wextra -Werror -I "${DIR}" \
+    "${DIR}/Tests/gxfp5130_matcher_tests.cpp" \
+    "${DIR}/NativeTouchID/daemon/matcher/gxfp5130/gxfp5130_matcher.cpp" \
+    -o "${OUT_DIR}/gxfp5130_matcher_tests"
+
 "${OUT_DIR}/gxfp5130_proto_tests"
 "${OUT_DIR}/gxfp5130_image_tests"
 "${OUT_DIR}/gxfp5130_fdt_tests"
 "${OUT_DIR}/gxfp5130_tls_tests"
 "${OUT_DIR}/gxfp5130_session_tests"
+"${OUT_DIR}/gxfp5130_matcher_tests"
