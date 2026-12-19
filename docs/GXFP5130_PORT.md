@@ -920,6 +920,58 @@ FDT (`flow/fdt.c`):
   - при несовпадении PSK/ошибке handshake есть понятная диагностика и
     отсутствует автоматическая перезапись PSK.
 
+**Статус реализации этапа 4 (код и synthetic-тесты готовы; live-проверка не выполнялась):**
+
+- TLS/PSK streaming: `transport/ntid_tls_psk.{hpp,cpp}` — TLS 1.2 PSK
+  handshake с фрагментацией/coalescing, повторный handshake, потоковая
+  расшифровка application records; synthetic-тесты `Tests/gxfp5130_tls_tests.cpp`.
+- Изображение/FDT: `sensors/gxfp5130/gxfp5130_image.{hpp,cpp}` (Goodix chunk,
+  CRC32/MPEG2, decoder Milan/Chicago raw/nav/U16LE, FPN subtraction/stretch
+  0..4095), `gxfp5130_fdt.{hpp,cpp}` (mode/status payloads, `WAIT_UP` retry
+  750 мс × 20, reverse/UP); тесты `gxfp5130_image_tests`,
+  `gxfp5130_fdt_tests`.
+- PSK и MilanL bootstrap: `gxfp5130_psk.{hpp,cpp}` (32 raw/64 hex, regular
+  non-symlink файл без group/other bits, без логирования секрета),
+  `gxfp5130_milanl.{hpp,cpp}` (OTP/config template/checksum/patch только для
+  chip `0x2208`).
+- Session flow: `gxfp5130_transport_if.hpp`, `gxfp5130_session.{hpp,cpp}`
+  (flush RX → chip ID → MilanL только для `0x2208` → `0xD0` → TLS handshake →
+  FDT WAIT_UP → dark capture `0x20` → `Idle`; последующий capture с FPN;
+  `shutdown(true)` отправляет best-effort `0x0E` notify + `0xD2` sleep cleanup
+  с ACK expectation, без reset-команд; локальные ключи/буферы очищаются).
+- Transport: `NTIDGxfpTransport` реализует `gxfp5130::Transport` и добавленные
+  `sendAsyncCommand`, `sendAckCommand`, `uploadConfigMcu`.
+- Интеграция в `NTIDGxfp5130Sensor`:
+  - `open()` загружает PSK из `--opt psk-file=<path>` или
+    `/var/db/NativeTouchID/gxfp5130.psk`, открывает session (`0xD0`) и
+    запускает worker, который ведёт TLS/FDT/dark capture; локальный буфер PSK
+    обнуляется сразу после `Session::open`;
+  - `handleControlCommand`: `info`, `psk-info` (только путь/состояние, без
+    секрета), `capture <path>` (асинхронный запрос worker'у, ожидание до 45 с);
+  - `--tool capture <path>` (алиас `capture-pgm`): отдельная temporary
+    session, explicit path, `.raw` → little-endian 16-bit, иначе 16-bit PGM
+    (`P5`, maxval 4095, big-endian); `--opt psk-file=...` учитывается и в CLI;
+  - `prepareForSleep()` останавливает worker и вызывает `shutdown(true)`
+    (`0x0E`+`0xD2`), `handleWake()` перечитывает PSK/переинициализирует
+    session; `close()` делает cleanup и освобождает ресурсы;
+  - `statusSummary()` показывает chip id, `psk_source`, TLS/mode состояние и
+    последнюю ошибку без PSK.
+- Тесты: `Tests/gxfp5130_session_tests.cpp` (PSK file/permissions/symlink/
+  directory/size, MilanL OTP/config/checksum/patch, synthetic TLS-PSK
+  handshake, activation dark capture, encrypted capture/FPN, timeout,
+  `pump()` RX/error, cleanup/no-cleanup) добавлены в `Tools/run_tests.sh`;
+  `./Tools/run_tests.sh` — 5 бинарников зелёные; Debug/Release
+  `xcodebuild ... CODE_SIGNING_ALLOWED=NO` собираются.
+- **Не выполнялось live**: `0xD0`, `0x20`, `0xD2`, `0x0E`, а также MilanL
+  `0xA6`/`0x90` на `0x2208` не отправлялись; валидный/актуальный PSK не
+  получен (DPAPI blob требует Windows, актуальность cache не подтверждена).
+  Live-проверка этапа 4 требует отдельного согласования и валидного PSK.
+- Открытые вопросы этапа 4: поведение/таймауты `D4` и chunked RX > `0xE00`
+  на реальном трафике, IRQ pin 75/PADCFG RMW, совместимость лицензий
+  LGPL-2.1/GPL-2.0 при переносе эталонного кода (решение по SIGFM/OpenCV —
+  этап 5), отсутствие matcher/`startEnroll`/`startMatch` и responder-
+  lifecycle для GXFP5130 (этап 5–6).
+
 ### Этап 5 — SIGFM matcher и шаблоны
 
 Цель: enrollment и match-on-host для GXFP5130.
